@@ -98,15 +98,18 @@ async function handleLoginFailure({ user, ipAddress, error }) {
 
 // ------------------------------------------------------------------ JWT (M6)
 
-function signAccessToken(userId, tokenFamilyId) {
-  return jwt.sign({ userId, tokenFamilyId, typ: 'access' }, env.jwtSecret, {
+// jti makes every issuance unique even within the same second (JWT iat has
+// one-second resolution). Without it a refresh issued immediately after login
+// is byte-identical to the original, which collides on tokenHash.
+export function signAccessToken(userId, tokenFamilyId) {
+  return jwt.sign({ userId, tokenFamilyId, typ: 'access', jti: uuidv7() }, env.jwtSecret, {
     algorithm: 'HS256',
     expiresIn: env.jwtExpiresIn
   })
 }
 
-function signRefreshToken(userId, tokenFamilyId) {
-  return jwt.sign({ userId, tokenFamilyId, typ: 'refresh' }, env.jwtRefreshSecret, {
+export function signRefreshToken(userId, tokenFamilyId) {
+  return jwt.sign({ userId, tokenFamilyId, typ: 'refresh', jti: uuidv7() }, env.jwtRefreshSecret, {
     algorithm: 'HS256',
     expiresIn: env.jwtRefreshExpiresIn
   })

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import argon2 from 'argon2'
 import { env } from '../config/env.js'
 
@@ -18,11 +19,17 @@ export function verifyPassword(hash, plain) {
   return argon2.verify(hash, plain, argon2Options())
 }
 
-// Tokens (reset, verification, refresh) are also stored as Argon2id hashes.
+// Token values are high-entropy (signed JWTs or randomUUID()), so a fast
+// deterministic digest is sufficient and - unlike Argon2id's random salt -
+// lets the API look a token up by hash with findUnique(). Argon2id here made
+// every hashToken() call return a different value, so refresh, e-mail
+// verification and password reset could never find their stored record.
 export function hashToken(token) {
-  return argon2.hash(token, argon2Options())
+  return createHash('sha256').update(token).digest('hex')
 }
 
 export function verifyTokenHash(hash, token) {
-  return argon2.verify(hash, token, argon2Options())
+  const expected = Buffer.from(hashToken(token), 'utf8')
+  const actual = Buffer.from(hash ?? '', 'utf8')
+  return expected.length === actual.length && timingSafeEqual(expected, actual)
 }
