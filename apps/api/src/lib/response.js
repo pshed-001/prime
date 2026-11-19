@@ -1,4 +1,10 @@
-import { AppError, ErrorCodes, ErrorMessage, ErrorStatus, detectPrismaFriendlyError } from './errors.js'
+import {
+  AppError,
+  ErrorCodes,
+  ErrorMessage,
+  detectPrismaFriendlyError,
+  getResponseStatus
+} from './errors.js'
 
 export function ok(res, data, status = 200) {
   res.set('Cache-Control', 'no-store, private')
@@ -15,7 +21,7 @@ export function fail(res, error) {
   const mapped = detectPrismaFriendlyError(error)
 
   if (mapped instanceof AppError) {
-    const status = mapped.httpStatus ?? ErrorStatus[mapped.code] ?? 500
+    const status = getResponseStatus(mapped)
     res.set('Cache-Control', 'no-store, private')
     const body = {
       success: false,

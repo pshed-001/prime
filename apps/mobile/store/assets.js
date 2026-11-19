@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { getDb } from '../lib/database.js'
 import { repoCreate, repoUpdate, repoSoftDelete, repoApplyServerRecord } from '../lib/repo.js'
+import { getCurrentUserId } from '../lib/session.js'
 import { uuidv7 } from '../utils/uuid.js'
 import { useSettingsStore } from './settings.js'
 
@@ -28,8 +29,10 @@ export const useAssetsStore = create((set, get) => ({
 
   async load() {
     const db = await getDb()
+    const userId = await getCurrentUserId()
     const rows = await db.getAllAsync(
-      'SELECT * FROM assets WHERE deleted_at IS NULL ORDER BY created_at DESC'
+      'SELECT * FROM assets WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at DESC',
+      userId
     )
     set({ assets: rows, loaded: true })
   },
@@ -38,7 +41,7 @@ export const useAssetsStore = create((set, get) => ({
     const base = useSettingsStore.getState().baseCurrency
     const record = {
       id: uuidv7(),
-      user_id: 'local-user',
+      user_id: await getCurrentUserId(),
       name: input.name,
       category: input.category,
       value: input.value,

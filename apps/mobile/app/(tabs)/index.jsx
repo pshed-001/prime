@@ -96,7 +96,7 @@ export default function DashboardScreen() {
 
   return (
     <ScrollView style={styles.flex} contentContainerStyle={styles.content}>
-      <SyncStatusBar onPress={runOnce} />
+      <SyncStatusBar onPress={() => runOnce()} />
 
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Cash balance</Text>

@@ -1,0 +1,4 @@
+# The pgbouncer build context is docker/ itself - keep its local env out.
+.env*
+.env
+.env.*

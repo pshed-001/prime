@@ -1,5 +1,8 @@
 // Normalise Prisma records (Decimal -> Number, Date -> ISO string) so JSON
 // responses match the exact shapes defined in Blueprint section 6.
+// IMPORTANT (M7): this is the ONLY place money Decimals become JS numbers.
+// Services must keep Prisma.Decimal through all aggregation/step
+// calculations, otherwise float drift is introduced before serialization.
 import { Prisma } from '@prisma/client'
 
 export function serializeRecord(value) {

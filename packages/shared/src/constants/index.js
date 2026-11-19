@@ -10,6 +10,8 @@ export const ASSET_CATEGORIES = [
   'OTHER'
 ]
 export const SYNC_OPS = ['CREATE', 'UPDATE', 'DELETE']
+// 'AI' is retained for legacy rows only - no AI scanning code remains in the
+// API or shared package. Removing the enum value would invalidate history.
 export const SOURCES = ['MANUAL', 'AI', 'IMPORTED']
 
 export const EXPENSE_CATEGORIES = [
@@ -41,10 +43,7 @@ export const SUPPORTED_CURRENCIES = [
   'AUD'
 ]
 
-export const MAX_AI_AMOUNT_DEFAULT = 10_000_000
-export const MAX_AI_AMOUNT_NGN = MAX_AI_AMOUNT_DEFAULT
 export const APP_SCHEME = 'prime'
-export const AI_RATE_LIMIT_PER_HOUR = 30
 export const SYNC_BATCH_SIZE = 50
 export const SYNC_MAX_RETRIES = 5
 export const PASSWORD_RESET_EXPIRY_MINUTES = 30

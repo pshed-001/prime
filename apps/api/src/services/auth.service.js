@@ -1,15 +1,14 @@
 import { v7 as uuidv7 } from 'uuid'
-import { Prisma } from '@prisma/client'
-import { prisma, basePrisma } from '../lib/prisma.js'
-import { asUser } from '../lib/rls.js'
+import { prisma, basePrisma, TRANSACTION_OPTIONS } from '../lib/prisma.js'
+import { asUser, withRls, withAnonymousTokenLookup } from '../lib/rls.js'
 import { generateBase32Secret, verifyTotp, otpauthUrl } from '../lib/totp.js'
-import { logger } from '../lib/logger.js'
+import { logger, redactSensitive } from '../lib/logger.js'
 import { env } from '../config/env.js'
 import { hashPassword, verifyPassword, hashToken } from '../lib/argon2.js'
 import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 import { serializeRecord } from '../lib/serialize.js'
 import { sendVerificationEmail, sendPasswordResetEmail } from '../lib/email.js'
-import { AccountLockedError } from '../middleware/rateLimit.js'
+import { AccountLockedError, ipKey } from '../middleware/rateLimit.js'
 import * as expenseService from './expense.service.js'
 import * as assetService from './asset.service.js'
 import {
@@ -20,32 +19,146 @@ import jwt from 'jsonwebtoken'
 
 const MAX_FAILED_ATTEMPTS = 10
 const ACCOUNT_LOCK_MS = 10 * 60 * 1000
+const FAILURE_WINDOW_MS = 15 * 60 * 1000
+const MAX_IP_FAILURES = 20
+
+// Per-IP failure counters complement the per-account counter: an attacker who
+// knows an email cannot lock somebody else's account from a single address,
+// while distributed brute force still trips the account lock (M5).
+const failuresByIp = new Map()
+const ipsByUser = new Map()
+
+function pruneFailures(now) {
+  for (const [key, entry] of failuresByIp) {
+    if (entry.expiresAt <= now) failuresByIp.delete(key)
+  }
+  for (const [key, ips] of ipsByUser) {
+    for (const [ip, expiresAt] of ips) {
+      if (expiresAt <= now) ips.delete(ip)
+    }
+    if (ips.size === 0) ipsByUser.delete(key)
+  }
+}
+
+function noteFailure(ipAddress, userId, now = Date.now()) {
+  pruneFailures(now)
+  const key = ipAddress || 'unknown'
+  const entry = failuresByIp.get(key) ?? { count: 0, expiresAt: now + FAILURE_WINDOW_MS }
+  entry.count += 1
+  failuresByIp.set(key, entry)
+
+  let ips = userId ? ipsByUser.get(userId) : null
+  if (userId) {
+    if (!ips) {
+      ips = new Map()
+      ipsByUser.set(userId, ips)
+    }
+    ips.set(key, now + FAILURE_WINDOW_MS)
+  }
+  return { ipFailures: entry.count, distinctIps: ips?.size ?? 0 }
+}
+
+function clearFailures(userId, ipAddress) {
+  if (userId) ipsByUser.delete(userId)
+  if (ipAddress) failuresByIp.delete(ipAddress)
+}
+
+function invalidCredentials() {
+  return new AppError(ErrorCodes.INVALID_CREDENTIALS, ErrorMessage[ErrorCodes.INVALID_CREDENTIALS], {
+    status: 401
+  })
+}
+
+async function handleLoginFailure({ user, ipAddress, error }) {
+  const { ipFailures, distinctIps } = noteFailure(ipAddress, user?.id ?? null)
+  if (user) {
+    const failedAttempts = user.failedAttempts + 1
+    // Lock only on a combined signal: enough account failures AND failures
+    // observed from more than one address. A single hostile IP gets throttled
+    // instead of being able to deny service to the account owner.
+    const lockedUntil =
+      failedAttempts >= MAX_FAILED_ATTEMPTS && distinctIps >= 2
+        ? new Date(Date.now() + ACCOUNT_LOCK_MS)
+        : null
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { failedAttempts, lockedUntil }
+    })
+    if (lockedUntil) throw AccountLockedError(lockedUntil)
+  }
+  if (ipFailures > MAX_IP_FAILURES) {
+    throw new AppError(
+      ErrorCodes.RATE_LIMIT_EXCEEDED,
+      ErrorMessage[ErrorCodes.RATE_LIMIT_EXCEEDED],
+      { status: 429 }
+    )
+  }
+  throw error
+}
+
+// ------------------------------------------------------------------ JWT (M6)
 
 function signAccessToken(userId, tokenFamilyId) {
-  return jwt.sign({ userId, tokenFamilyId }, env.jwtSecret, {
+  return jwt.sign({ userId, tokenFamilyId, typ: 'access' }, env.jwtSecret, {
+    algorithm: 'HS256',
     expiresIn: env.jwtExpiresIn
   })
 }
 
 function signRefreshToken(userId, tokenFamilyId) {
-  return jwt.sign({ userId, tokenFamilyId }, env.jwtRefreshSecret, {
+  return jwt.sign({ userId, tokenFamilyId, typ: 'refresh' }, env.jwtRefreshSecret, {
+    algorithm: 'HS256',
     expiresIn: env.jwtRefreshExpiresIn
   })
 }
 
-async function storeRefreshTokenHash(userId, tokenFamilyId, token) {
-  const tokenHash = await hashToken(token)
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
-  return prisma.refreshToken.create({
-    data: { id: uuidv7(), userId, tokenFamilyId, tokenHash, expiresAt }
+function verifyJwt(rawToken, secret, expectedTyp) {
+  const payload = jwt.verify(rawToken, secret, { algorithms: ['HS256'] })
+  if (!payload || payload.typ !== expectedTyp || !payload.userId) {
+    throw new Error('Unexpected JWT type')
+  }
+  return payload
+}
+
+function createRefreshRecord(tx, { userId, tokenFamilyId, tokenHash }) {
+  return tx.refreshToken.create({
+    data: {
+      id: uuidv7(),
+      userId,
+      tokenFamilyId,
+      tokenHash,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+    }
   })
 }
 
 async function issueTokenPair(userId, tokenFamilyId) {
   const accessToken = signAccessToken(userId, tokenFamilyId)
   const refreshToken = signRefreshToken(userId, tokenFamilyId)
-  await storeRefreshTokenHash(userId, tokenFamilyId, refreshToken)
+  const tokenHash = await hashToken(refreshToken)
+  await asUser(userId, () =>
+    prisma.refreshToken.create({
+      data: {
+        id: uuidv7(),
+        userId,
+        tokenFamilyId,
+        tokenHash,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+      }
+    })
+  )
   return { accessToken, refreshToken }
+}
+
+async function assertPassword(user, password) {
+  let matches = false
+  try {
+    matches = await verifyPassword(user.passwordHash, password)
+  } catch {
+    matches = false
+  }
+  if (!matches) throw invalidCredentials()
+  return user
 }
 
 // ---------------------------------------------------------------- register
@@ -60,36 +173,32 @@ export async function register({ email, password, timezone, baseCurrency }) {
 
   const passwordHash = await hashPassword(password)
   const userId = uuidv7()
+  const token = crypto.randomUUID()
+  const tokenHash = await hashToken(token)
 
-  // user_settings carries FORCE RLS with a WITH CHECK: the creating transaction
-  // must run on one connection that first sets app.current_user_id to the new
-  // user's id (DB-09). Users is not RLS-protected, so the base client plus an
-  // explicit SET LOCAL is deterministic here.
+  // user_settings and password_reset_tokens carry FORCE RLS with WITH CHECK:
+  // the creating transaction must run on one connection that first sets
+  // app.current_user_id to the new user's id (DB-09, M1).
   await basePrisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT set_config('app.current_user_id', ${userId}, TRUE)`
     await tx.user.create({ data: { id: userId, email, passwordHash } })
     await tx.userSettings.create({ data: { id: uuidv7(), userId, timezone, baseCurrency } })
-  })
-
-  const token = crypto.randomUUID()
-  const tokenHash = await hashToken(token)
-  await prisma.passwordResetToken.create({
-    // Reuse the token table pattern: verification token is stored hashed and
-    // single-use with a 24-hour expiry (NFR-SEC-11).
-    data: {
-      id: uuidv7(),
-      userId,
-      tokenHash,
-      expiresAt: new Date(Date.now() + EMAIL_VERIFY_EXPIRY_HOURS * 60 * 60 * 1000),
-      usedAt: null,
-      purpose: 'EMAIL_VERIFY'
-    }
-  })
+    await tx.passwordResetToken.create({
+      data: {
+        id: uuidv7(),
+        userId,
+        tokenHash,
+        expiresAt: new Date(Date.now() + EMAIL_VERIFY_EXPIRY_HOURS * 60 * 60 * 1000),
+        usedAt: null,
+        purpose: 'EMAIL_VERIFY'
+      }
+    })
+  }, TRANSACTION_OPTIONS)
 
   // Fire-and-forget: the response must stay in the ms range; failures are still
   // captured and logged (matching the previous try/catch semantics).
   sendVerificationEmail({ to: email, token }).catch((error) => {
-    logger.error('[auth] verification email send failed', { email, error: error.message })
+    logger.error('[auth] verification email send failed', { email, error: redactSensitive(error.message) })
   })
 
   return { message: 'Account created. Check your email to verify your account.' }
@@ -99,38 +208,42 @@ export async function register({ email, password, timezone, baseCurrency }) {
 
 export async function verifyEmail(token) {
   const tokenHash = await hashToken(token)
-  const record = await prisma.passwordResetToken.findUnique({ where: { tokenHash } })
-  if (!record || record.purpose !== 'EMAIL_VERIFY') {
-    throw new AppError(
+  const record = await withAnonymousTokenLookup((tx) =>
+    tx.passwordResetToken.findUnique({ where: { tokenHash } })
+  )
+  const invalid = () =>
+    new AppError(
       ErrorCodes.INVALID_VERIFICATION_TOKEN,
       ErrorMessage[ErrorCodes.INVALID_VERIFICATION_TOKEN],
       { status: 400 }
     )
-  }
-  if (record.usedAt || record.expiresAt < new Date()) {
-    throw new AppError(
-      ErrorCodes.INVALID_VERIFICATION_TOKEN,
-      ErrorMessage[ErrorCodes.INVALID_VERIFICATION_TOKEN],
-      { status: 400 }
-    )
-  }
-  await prisma.$transaction([
-    prisma.user.update({ where: { id: record.userId }, data: { emailVerified: true } }),
-    prisma.passwordResetToken.update({ where: { id: record.id }, data: { usedAt: new Date() } })
-  ])
+  if (!record || record.purpose !== 'EMAIL_VERIFY') throw invalid()
+  if (record.usedAt || record.expiresAt < new Date()) throw invalid()
+
+  // H4: one base-client transaction + one SET LOCAL for both statements.
+  const claimed = await asUser(record.userId, () =>
+    withRls(async (tx) => {
+      const result = await tx.passwordResetToken.updateMany({
+        where: { id: record.id, usedAt: null, expiresAt: { gt: new Date() } },
+        data: { usedAt: new Date() }
+      })
+      if (result.count !== 1) return false
+      await tx.user.update({ where: { id: record.userId }, data: { emailVerified: true } })
+      return true
+    })
+  )
+  if (!claimed) throw invalid()
   return { message: 'Email verified. You can now log in.' }
 }
 
 // ------------------------------------------------------------------- login
 
-export async function login({ email, password, totpCode }) {
+export async function login({ email, password, totpCode, ipAddress }) {
   // users is not RLS-protected: lookup by email works without a session var.
   const user = await prisma.user.findUnique({ where: { email } })
   if (!user) {
     // Byte-identical to wrong-password (API-05). No user enumeration.
-    throw new AppError(ErrorCodes.INVALID_CREDENTIALS, ErrorMessage[ErrorCodes.INVALID_CREDENTIALS], {
-      status: 401
-    })
+    await handleLoginFailure({ user: null, ipAddress, error: invalidCredentials() })
   }
   if (!user.emailVerified) {
     throw new AppError(ErrorCodes.EMAIL_NOT_VERIFIED, ErrorMessage[ErrorCodes.EMAIL_NOT_VERIFIED], {
@@ -143,16 +256,27 @@ export async function login({ email, password, totpCode }) {
 
   const valid = await verifyPassword(user.passwordHash, password)
   if (!valid) {
-    const failedAttempts = user.failedAttempts + 1
-    const lockedUntil = failedAttempts >= MAX_FAILED_ATTEMPTS ? new Date(Date.now() + ACCOUNT_LOCK_MS) : null
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { failedAttempts, lockedUntil }
-    })
-    if (lockedUntil) throw AccountLockedError(lockedUntil)
-    throw new AppError(ErrorCodes.INVALID_CREDENTIALS, ErrorMessage[ErrorCodes.INVALID_CREDENTIALS], {
-      status: 401
-    })
+    await handleLoginFailure({ user, ipAddress, error: invalidCredentials() })
+  }
+
+  // FR-AUTH-06: a second factor when the user enabled MFA. Missing code and a
+  // wrong code are distinguishable (MFA_REQUIRED 403 vs INVALID_MFA_CODE 401).
+  // Failed TOTP attempts count toward the combined lockout (M5).
+  if (user.mfaEnabled) {
+    if (!totpCode) {
+      throw new AppError(ErrorCodes.MFA_REQUIRED, ErrorMessage[ErrorCodes.MFA_REQUIRED], {
+        status: 403
+      })
+    }
+    if (!verifyTotp(user.mfaSecret, totpCode)) {
+      await handleLoginFailure({
+        user,
+        ipAddress,
+        error: new AppError(ErrorCodes.INVALID_MFA_CODE, ErrorMessage[ErrorCodes.INVALID_MFA_CODE], {
+          status: 401
+        })
+      })
+    }
   }
 
   if (user.failedAttempts > 0 || user.lockedUntil) {
@@ -161,18 +285,7 @@ export async function login({ email, password, totpCode }) {
       data: { failedAttempts: 0, lockedUntil: null }
     })
   }
-
-  // FR-AUTH-06: a second factor when the user enabled MFA. Missing code and a
-  // wrong code are distinguishable (MFA_REQUIRED 403 vs INVALID_MFA_CODE 401).
-  if (user.mfaEnabled) {
-    if (!totpCode || !verifyTotp(user.mfaSecret, totpCode)) {
-      throw new AppError(
-        totpCode ? ErrorCodes.INVALID_MFA_CODE : ErrorCodes.MFA_REQUIRED,
-        ErrorMessage[totpCode ? ErrorCodes.INVALID_MFA_CODE : ErrorCodes.MFA_REQUIRED],
-        { status: totpCode ? 401 : 403 }
-      )
-    }
-  }
+  clearFailures(user.id, ipAddress)
 
   const tokenFamilyId = uuidv7()
   const { accessToken, refreshToken } = await issueTokenPair(user.id, tokenFamilyId)
@@ -195,8 +308,7 @@ export async function login({ email, password, totpCode }) {
             timezone: settings.timezone,
             baseCurrency: settings.baseCurrency,
             dailyBudget: settings.dailyBudget,
-            theme: settings.theme,
-            aiConsentGiven: settings.aiConsentGiven
+            theme: settings.theme
           }
         : null
     })
@@ -205,11 +317,12 @@ export async function login({ email, password, totpCode }) {
 
 // ------------------------------------------------------------- MFA (FR-AUTH-06)
 
-export async function startMfaSetup(userId) {
+export async function startMfaSetup(userId, password) {
   const user = await prisma.user.findUnique({ where: { id: userId } })
   if (!user) {
     throw new AppError(ErrorCodes.NOT_FOUND, ErrorMessage[ErrorCodes.NOT_FOUND], { status: 404 })
   }
+  await assertPassword(user, password)
   if (user.mfaEnabled) {
     throw new AppError(ErrorCodes.FORBIDDEN, 'Two-factor authentication is already enabled.', {
       status: 409
@@ -221,11 +334,12 @@ export async function startMfaSetup(userId) {
   return serializeRecord({ secret, otpauthUrl: otpauthUrl(secret, user.email) })
 }
 
-export async function confirmMfaSetup({ userId, totpCode }) {
+export async function confirmMfaSetup({ userId, password, totpCode }) {
   const user = await prisma.user.findUnique({ where: { id: userId } })
   if (!user) {
     throw new AppError(ErrorCodes.NOT_FOUND, ErrorMessage[ErrorCodes.NOT_FOUND], { status: 404 })
   }
+  await assertPassword(user, password)
   if (user.mfaEnabled) {
     throw new AppError(ErrorCodes.FORBIDDEN, 'Two-factor authentication is already enabled.', {
       status: 409
@@ -262,9 +376,9 @@ export async function disableMfa({ userId, totpCode }) {
 export async function refresh(rawRefreshToken) {
   let payload
   try {
-    payload = jwt.verify(rawRefreshToken, env.jwtRefreshSecret)
+    payload = verifyJwt(rawRefreshToken, env.jwtRefreshSecret, 'refresh')
   } catch (error) {
-    if (error.name === 'TokenExpiredError') {
+    if (error?.name === 'TokenExpiredError') {
       throw new AppError(ErrorCodes.REFRESH_TOKEN_EXPIRED, ErrorMessage[ErrorCodes.REFRESH_TOKEN_EXPIRED], {
         status: 401
       })
@@ -275,63 +389,80 @@ export async function refresh(rawRefreshToken) {
   }
 
   const tokenHash = await hashToken(rawRefreshToken)
-  const record = await prisma.refreshToken.findUnique({ where: { tokenHash } })
-  if (!record) {
-    throw new AppError(ErrorCodes.TOKEN_INVALID, ErrorMessage[ErrorCodes.TOKEN_INVALID], {
-      status: 401
-    })
-  }
-  if (record.consumed) {
-    // Token reuse - assume theft, invalidate the whole family (FR-AUTH-05).
-    await prisma.refreshToken.updateMany({
-      where: { tokenFamilyId: record.tokenFamilyId },
-      data: { consumed: true, consumedAt: new Date() }
-    })
-    throw new AppError(ErrorCodes.REFRESH_TOKEN_REUSED, ErrorMessage[ErrorCodes.REFRESH_TOKEN_REUSED], {
-      status: 401
-    })
-  }
+  const record = await withAnonymousTokenLookup((tx) =>
+    tx.refreshToken.findUnique({ where: { tokenHash } })
+  )
+  const invalid = () =>
+    new AppError(ErrorCodes.TOKEN_INVALID, ErrorMessage[ErrorCodes.TOKEN_INVALID], { status: 401 })
+  if (!record || record.userId !== payload.userId) throw invalid()
   if (record.expiresAt < new Date()) {
     throw new AppError(ErrorCodes.REFRESH_TOKEN_EXPIRED, ErrorMessage[ErrorCodes.REFRESH_TOKEN_EXPIRED], {
       status: 401
     })
   }
 
-  await prisma.$transaction([
-    prisma.refreshToken.update({
-      where: { id: record.id },
-      data: { consumed: true, consumedAt: new Date() }
-    })
-  ])
+  const tokenFamilyId = record.tokenFamilyId
+  const accessToken = signAccessToken(record.userId, tokenFamilyId)
+  const refreshToken = signRefreshToken(record.userId, tokenFamilyId)
+  const nextTokenHash = await hashToken(refreshToken)
 
-  const { accessToken, refreshToken } = await issueTokenPair(record.userId, record.tokenFamilyId)
-  return { accessToken, refreshToken }
+  // H1/H4: claim, revoke-on-reuse and issue the replacement pair in ONE
+  // base-client transaction with ONE SET LOCAL. A concurrent request with the
+  // same token sees count===0 and revokes the whole family.
+  const outcome = await asUser(record.userId, () =>
+    withRls(async (tx) => {
+      const claimed = await tx.refreshToken.updateMany({
+        where: { id: record.id, consumed: false, expiresAt: { gt: new Date() } },
+        data: { consumed: true, consumedAt: new Date() }
+      })
+      if (claimed.count !== 1) {
+        await tx.refreshToken.updateMany({
+          where: { tokenFamilyId, consumed: false },
+          data: { consumed: true, consumedAt: new Date() }
+        })
+        return { reused: true }
+      }
+      await createRefreshRecord(tx, {
+        userId: record.userId,
+        tokenFamilyId,
+        tokenHash: nextTokenHash
+      })
+      return { reused: false, tokens: { accessToken, refreshToken } }
+    })
+  )
+
+  if (outcome.reused) {
+    throw new AppError(ErrorCodes.REFRESH_TOKEN_REUSED, ErrorMessage[ErrorCodes.REFRESH_TOKEN_REUSED], {
+      status: 401
+    })
+  }
+  return outcome.tokens
 }
 
 // ------------------------------------------------------------------ logout
 
 export async function logout(userId, familyId) {
-  if (familyId) {
-    await prisma.refreshToken.updateMany({
-      where: { userId, tokenFamilyId: familyId },
+  const where = familyId ? { userId, tokenFamilyId: familyId } : { userId }
+  await asUser(userId, () =>
+    prisma.refreshToken.updateMany({
+      where,
       data: { consumed: true, consumedAt: new Date() }
     })
-    return { message: 'Session signed out.' }
+  )
+  return {
+    message: familyId ? 'Session signed out.' : 'Signed out on all devices.'
   }
-  await prisma.refreshToken.updateMany({
-    where: { userId },
-    data: { consumed: true, consumedAt: new Date() }
-  })
-  return { message: 'Signed out on all devices.' }
 }
 
 // ---------------------------------------------------------------------- me
 
 export async function getMe(userId) {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    include: { settings: true }
-  })
+  const user = await asUser(userId, () =>
+    prisma.user.findUnique({
+      where: { id: userId },
+      include: { settings: true }
+    })
+  )
   if (!user) {
     throw new AppError(ErrorCodes.NOT_FOUND, ErrorMessage[ErrorCodes.NOT_FOUND], { status: 404 })
   }
@@ -345,23 +476,24 @@ export async function getMe(userId) {
           timezone: user.settings.timezone,
           baseCurrency: user.settings.baseCurrency,
           dailyBudget: user.settings.dailyBudget,
-          theme: user.settings.theme,
-          aiConsentGiven: user.settings.aiConsentGiven
+          theme: user.settings.theme
         }
       : null
   })
 }
 
 export async function listActiveSessions(userId) {
-  const families = await prisma.refreshToken.findMany({
-    where: { userId, consumed: false },
-    select: {
-      tokenFamilyId: true,
-      createdAt: true,
-      expiresAt: true
-    },
-    orderBy: { createdAt: 'desc' }
-  })
+  const families = await asUser(userId, () =>
+    prisma.refreshToken.findMany({
+      where: { userId, consumed: false },
+      select: {
+        tokenFamilyId: true,
+        createdAt: true,
+        expiresAt: true
+      },
+      orderBy: { createdAt: 'desc' }
+    })
+  )
   return serializeRecord(families)
 }
 
@@ -407,24 +539,28 @@ export async function forgotPassword(email) {
   // Always succeeds - no user enumeration (design doc 9.4).
   const user = await prisma.user.findUnique({ where: { email } })
   if (user && user.emailVerified) {
-    await prisma.passwordResetToken.updateMany({
-      where: { userId: user.id, usedAt: null, purpose: 'PASSWORD_RESET' },
-      data: { usedAt: new Date() }
-    })
     const token = crypto.randomUUID()
     const tokenHash = await hashToken(token)
-    await prisma.passwordResetToken.create({
-      data: {
-        id: uuidv7(),
-        userId: user.id,
-        tokenHash,
-        expiresAt: new Date(Date.now() + PASSWORD_RESET_EXPIRY_MINUTES * 60 * 1000),
-        purpose: 'PASSWORD_RESET'
-      }
-    })
+    await asUser(user.id, () =>
+      withRls(async (tx) => {
+        await tx.passwordResetToken.updateMany({
+          where: { userId: user.id, usedAt: null, purpose: 'PASSWORD_RESET' },
+          data: { usedAt: new Date() }
+        })
+        await tx.passwordResetToken.create({
+          data: {
+            id: uuidv7(),
+            userId: user.id,
+            tokenHash,
+            expiresAt: new Date(Date.now() + PASSWORD_RESET_EXPIRY_MINUTES * 60 * 1000),
+            purpose: 'PASSWORD_RESET'
+          }
+        })
+      })
+    )
     // Fire-and-forget with the same logged failure handling (non-blocking).
     sendPasswordResetEmail({ to: email, token }).catch((error) => {
-      logger.error('[auth] reset email failed', { email, error: error.message })
+      logger.error('[auth] reset email failed', { email, error: redactSensitive(error.message) })
     })
   }
   return { message: 'If an account exists for that email, a reset link has been sent.' }
@@ -434,27 +570,33 @@ export async function forgotPassword(email) {
 
 export async function resetPassword(token, newPassword) {
   const tokenHash = await hashToken(token)
-  const record = await prisma.passwordResetToken.findUnique({ where: { tokenHash } })
-  if (!record || record.purpose !== 'PASSWORD_RESET') {
-    throw new AppError(ErrorCodes.INVALID_RESET_TOKEN, ErrorMessage[ErrorCodes.INVALID_RESET_TOKEN], {
+  const record = await withAnonymousTokenLookup((tx) =>
+    tx.passwordResetToken.findUnique({ where: { tokenHash } })
+  )
+  const invalid = () =>
+    new AppError(ErrorCodes.INVALID_RESET_TOKEN, ErrorMessage[ErrorCodes.INVALID_RESET_TOKEN], {
       status: 400
     })
-  }
-  if (record.usedAt || record.expiresAt < new Date()) {
-    throw new AppError(ErrorCodes.INVALID_RESET_TOKEN, ErrorMessage[ErrorCodes.INVALID_RESET_TOKEN], {
-      status: 400
-    })
-  }
+  if (!record || record.purpose !== 'PASSWORD_RESET') throw invalid()
+  if (record.usedAt || record.expiresAt < new Date()) throw invalid()
 
   const passwordHash = await hashPassword(newPassword)
-  await prisma.$transaction([
-    prisma.user.update({ where: { id: record.userId }, data: { passwordHash } }),
-    prisma.passwordResetToken.update({ where: { id: record.id }, data: { usedAt: new Date() } }),
-    // Invalidate all refresh token families (FR-AUTH-11).
-    prisma.refreshToken.updateMany({
-      where: { userId: record.userId, consumed: false },
-      data: { consumed: true, consumedAt: new Date() }
+  const claimed = await asUser(record.userId, () =>
+    withRls(async (tx) => {
+      const result = await tx.passwordResetToken.updateMany({
+        where: { id: record.id, usedAt: null, expiresAt: { gt: new Date() } },
+        data: { usedAt: new Date() }
+      })
+      if (result.count !== 1) return false
+      await tx.user.update({ where: { id: record.userId }, data: { passwordHash } })
+      // Invalidate all refresh token families (FR-AUTH-11).
+      await tx.refreshToken.updateMany({
+        where: { userId: record.userId, consumed: false },
+        data: { consumed: true, consumedAt: new Date() }
+      })
+      return true
     })
-  ])
+  )
+  if (!claimed) throw invalid()
   return { message: 'Password updated. Please log in.' }
 }

@@ -26,7 +26,6 @@
     "@prisma/adapter-pg": "^7.10.0",
     "@prisma/client": "^7.0.0",
     "argon2": "^0.44.0",
-    "axios": "^1.18.1",
     "compression": "^1.8.1",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
@@ -35,14 +34,13 @@
     "express-slow-down": "^3.1.0",
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.3",
-    "multer": "^1.4.5-lts.2",
     "pg": "^8.23.0",
     "uuid": "^14.0.1",
     "winston": "^3.19.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14",
+    "nodemon": "^3.1.11",
     "prisma": "^7.0.0"
   }
 }

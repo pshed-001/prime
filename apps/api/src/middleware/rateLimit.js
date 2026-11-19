@@ -6,7 +6,7 @@ import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 // IPv6-aware key. express-rate-limit's default aggregates IPv6 to a /56
 // subnet; callers must route IP fallbacks through ipKeyGenerator or v8 rejects
 // the config at boot and IPv6 addresses can rotate /64s to dodge the limiter.
-const ipKey = (req) =>
+export const ipKey = (req) =>
   ipKeyGenerator(req.ip ?? req.socket?.remoteAddress ?? req.connection?.remoteAddress ?? 'unknown')
 
 

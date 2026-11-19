@@ -50,7 +50,7 @@ export default function BiometricScreen() {
       const result = await LocalAuthentication.authenticateAsync({
         promptMessage: 'Unlock PRIME with your fingerprint or face',
         cancelLabel: 'Cancel',
-        disableDeviceFallback: false
+        disableDeviceFallback: true
       })
       if (result.success) {
         router.replace('/(tabs)')

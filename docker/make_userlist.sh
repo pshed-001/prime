@@ -18,5 +18,5 @@ ADMIN_PASSWORD="${PGBOUNCER_ADMIN_PASSWORD:-prime_admin_password}"
 printf '"%s" "%s"\n' "$APP_NAME" "$APP_PASSWORD"       >> /etc/pgbouncer/userlist.txt
 printf '"%s" "%s"\n' "$ADMIN_NAME" "$ADMIN_PASSWORD"   >> /etc/pgbouncer/userlist.txt
 
-chown postgres:postgres /etc/pgbouncer/userlist.txt
+chown pgbouncer:postgres /etc/pgbouncer/userlist.txt
 chmod 600 /etc/pgbouncer/userlist.txt

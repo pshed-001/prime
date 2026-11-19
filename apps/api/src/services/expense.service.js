@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma.js'
 import { withRls } from '../lib/rls.js'
 import { convert } from '../lib/exchange-rate.js'
 import { serializeRecord } from '../lib/serialize.js'
+import { dayRangeInTimezone } from '../lib/time.js'
 import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 
 function notFound() {
@@ -15,32 +16,19 @@ async function getBaseCurrency(userId) {
   return settings?.baseCurrency ?? 'NGN'
 }
 
-function dayRangeInTimezone(date, timezone) {
-  // Determine [start, end) of a calendar date in the user's IANA timezone.
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).formatToParts(date)
-  const values = Object.fromEntries(parts.map((p) => [p.type, p.value]))
-  const start = new Date(`${values.year}-${values.month}-${values.day}T00:00:00.000Z`)
-  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000)
-  return { start, end }
-}
-
 export async function createExpense({ userId, data }) {
   const baseCurrency = await getBaseCurrency(userId)
-  let body = { ...data }
+  const body = { ...data }
+  const amount = new Prisma.Decimal(body.amount)
 
   if (body.currency === baseCurrency) {
-    body.amountBase = new Prisma.Decimal(body.amount)
+    body.amountBase = amount
     body.exchangeRate = new Prisma.Decimal(1)
     body.rateIsEstimate = false
   } else {
     const conv = await convert({
       userId,
-      amount: body.amount,
+      amount,
       fromCurrency: body.currency,
       baseCurrency
     })
@@ -50,7 +38,8 @@ export async function createExpense({ userId, data }) {
   }
 
   const expense = await prisma.expense.create({
-    data: { userId, ...body, id: body.id ?? uuidv7() }
+    // Authenticated identity wins over echoed client fields (H2).
+    data: { ...body, id: body.id ?? uuidv7(), userId }
   })
   return serializeRecord(expense)
 }
@@ -101,20 +90,24 @@ export async function updateExpense({ userId, id, data }) {
 
   const baseCurrency = await getBaseCurrency(userId)
   const next = { ...data }
-  if (next.currency && next.amount && next.currency !== baseCurrency) {
-    const conv = await convert({
-      userId,
-      amount: next.amount,
-      fromCurrency: next.currency,
-      baseCurrency
-    })
-    next.amountBase = conv.amountBase
-    next.exchangeRate = conv.exchangeRate
-    next.rateIsEstimate = conv.rateIsEstimate
-  } else if (next.currency === baseCurrency) {
-    next.amountBase = new Prisma.Decimal(next.amount ?? existing.amount)
-    next.exchangeRate = new Prisma.Decimal(1)
-    next.rateIsEstimate = false
+  // M8: a currency-less update still uses the stored currency, and changing
+  // the amount (even in the same currency) always recomputes amountBase/rate.
+  const currency = next.currency ?? existing.currency
+  const amountChanged = next.amount !== undefined
+  const currencyChanged = next.currency !== undefined && next.currency !== existing.currency
+
+  if (amountChanged || currencyChanged || currency !== baseCurrency) {
+    const amount = new Prisma.Decimal(next.amount ?? existing.amount)
+    if (currency === baseCurrency) {
+      next.amountBase = amount
+      next.exchangeRate = new Prisma.Decimal(1)
+      next.rateIsEstimate = false
+    } else {
+      const conv = await convert({ userId, amount, fromCurrency: currency, baseCurrency })
+      next.amountBase = conv.amountBase
+      next.exchangeRate = conv.exchangeRate
+      next.rateIsEstimate = conv.rateIsEstimate
+    }
   }
 
   const changedFields = Object.fromEntries(
@@ -128,7 +121,7 @@ export async function updateExpense({ userId, id, data }) {
   const expense = await withRls(async (tx) => {
     const updated = await tx.expense.update({
       where: { id },
-      data: { ...next, version: { increment: 1 } }
+      data: { ...next, userId, version: { increment: 1 } }
     })
     await tx.auditLog.create({
       data: {
@@ -137,8 +130,8 @@ export async function updateExpense({ userId, id, data }) {
         tableName: 'expenses',
         recordId: id,
         operation: 'UPDATE',
-        changedFields,
-        previousValues
+        changedFields: serializeRecord(changedFields),
+        previousValues: serializeRecord(previousValues)
       }
     })
     return updated
@@ -182,6 +175,7 @@ export async function summaryByRange({ userId, from, to, timezone = 'UTC' }) {
     start = new Date(from)
     end = new Date(to)
   } else {
+    // M9: real local midnight -> UTC instant, not T00:00:00Z.
     const range = dayRangeInTimezone(new Date(), tz)
     start = range.start
     end = range.end
@@ -192,17 +186,19 @@ export async function summaryByRange({ userId, from, to, timezone = 'UTC' }) {
     select: { type: true, amountBase: true }
   })
 
-  let totalIncome = 0
-  let totalExpense = 0
+  // M7: stay Decimal through the whole aggregation; serialization converts.
+  let totalIncome = new Prisma.Decimal(0)
+  let totalExpense = new Prisma.Decimal(0)
   for (const row of rows) {
-    const value = Number(row.amountBase)
-    if (row.type === 'INCOME') totalIncome += value
-    else totalExpense += value
+    if (row.type === 'INCOME') totalIncome = totalIncome.plus(row.amountBase)
+    else totalExpense = totalExpense.plus(row.amountBase)
   }
-  const netBalance = totalIncome - totalExpense
-  const dailyBudget = settings?.dailyBudget ? Number(settings.dailyBudget) : null
+  const netBalance = totalIncome.minus(totalExpense)
+  const dailyBudget = settings?.dailyBudget ? new Prisma.Decimal(settings.dailyBudget) : null
   const budgetUsedPercent =
-    dailyBudget && totalExpense > 0 ? Math.min(1000, Math.round((totalExpense / dailyBudget) * 100)) : 0
+    dailyBudget && totalExpense.gt(0)
+      ? Math.min(1000, Math.round(totalExpense.div(dailyBudget).times(100).toNumber()))
+      : 0
 
   return serializeRecord({
     date: start.toISOString().slice(0, 10),
@@ -226,15 +222,16 @@ export async function recomputeBaseCurrency(userId, newBaseCurrency) {
     select: { id: true, amount: true, currency: true }
   })
   for (const row of rows) {
+    const amount = new Prisma.Decimal(row.amount)
     if (row.currency === newBaseCurrency) {
       await prisma.expense.update({
         where: { id: row.id },
-        data: { amountBase: new Prisma.Decimal(row.amount), exchangeRate: new Prisma.Decimal(1), rateIsEstimate: false }
+        data: { amountBase: amount, exchangeRate: new Prisma.Decimal(1), rateIsEstimate: false }
       })
     } else {
       const conv = await convert({
         userId,
-        amount: row.amount,
+        amount,
         fromCurrency: row.currency,
         baseCurrency: newBaseCurrency
       })

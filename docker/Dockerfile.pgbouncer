@@ -1,16 +1,19 @@
 FROM alpine:3.20
 
-RUN apk add --no-cache pgbouncer
+# gettext provides envsubst so the ini template can be rendered at startup.
+RUN apk add --no-cache pgbouncer gettext
 
-COPY pgbouncer.ini /etc/pgbouncer/pgbouncer.ini
+COPY pgbouncer.ini.tmpl /etc/pgbouncer/pgbouncer.ini.tmpl
 COPY make_userlist.sh /usr/local/bin/make_userlist.sh
 
 RUN chmod +x /usr/local/bin/make_userlist.sh \
-  && chown -R postgres:postgres /etc/pgbouncer
+  && chown -R pgbouncer:postgres /etc/pgbouncer
 
-USER postgres
+# Alpine's pgbouncer package creates user pgbouncer with primary group postgres.
+USER pgbouncer
 
 EXPOSE 5432
 
-# Regenerate userlist from env on every start, then run pgbouncer.
-CMD ["sh", "-c", "/usr/local/bin/make_userlist.sh && exec pgbouncer /etc/pgbouncer/pgbouncer.ini"]
+# Render the config from the environment, regenerate the SCRAM userlist,
+# then hand off to pgbouncer.
+CMD ["sh", "-c", "envsubst '${PGBOUNCER_DB_HOST} ${PGBOUNCER_DB_PORT} ${PGBOUNCER_DATABASE}' < /etc/pgbouncer/pgbouncer.ini.tmpl > /etc/pgbouncer/pgbouncer.ini && /usr/local/bin/make_userlist.sh && exec pgbouncer /etc/pgbouncer/pgbouncer.ini"]

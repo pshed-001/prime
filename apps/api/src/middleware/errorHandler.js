@@ -1,39 +1,45 @@
-import { logger } from '../lib/logger.js'
-import { ErrorCodes, ErrorMessage } from '../lib/errors.js'
+import { logger, redactUrl, redactSensitive } from '../lib/logger.js'
+import {
+  AppError,
+  ErrorCodes,
+  ErrorMessage,
+  detectPrismaFriendlyError,
+  getResponseStatus
+} from '../lib/errors.js'
 import { fail } from '../lib/response.js'
 
 export function notFoundHandler(req, res) {
-  return fail(res, {
-    code: ErrorCodes.NOT_FOUND,
-    message: ErrorMessage[ErrorCodes.NOT_FOUND],
-    httpStatus: 404
-  })
+  return fail(
+    res,
+    new AppError(ErrorCodes.NOT_FOUND, ErrorMessage[ErrorCodes.NOT_FOUND], { status: 404 })
+  )
 }
 
 // Express 5 catches async errors automatically and forwards them here.
 export function globalErrorHandler(err, req, res, next) {
+  // fail() performs the same Prisma -> AppError mapping; mirror it here so the
+  // logged status/code are the ones actually sent to the client (M3).
+  let outgoing = err
+  try {
+    outgoing = detectPrismaFriendlyError(err)
+  } catch (mapped) {
+    outgoing = mapped
+  }
+  const status = getResponseStatus(outgoing, res.statusCode)
+
   logger.error('[http] request failed', {
     method: req.method,
-    path: req.originalUrl,
-    status: err?.status ?? res.statusCode,
+    path: redactUrl(req.originalUrl),
+    status,
     userId: req.user?.id ?? null,
     deviceId: req.deviceId ?? null,
     ip: req.ip ?? null,
-    code: err?.code ?? null,
-    error: err?.message
+    code: outgoing?.code ?? err?.code ?? null,
+    error: redactSensitive(outgoing?.message ?? err?.message)
   })
   // Never leak stack traces in production (rule API-03 / C-01).
   if (req.app.get('env') === 'production' && err?.stack) {
     delete err.stack
   }
-  if (err?.name === 'MulterError') {
-    // Oversized uploads surface as MulterError, not AppError (routes/ai.js).
-    const code = err.code === 'LIMIT_FILE_SIZE' ? ErrorCodes.IMAGE_TOO_LARGE : ErrorCodes.VALIDATION_FAILED
-    return fail(res, {
-      code,
-      message: ErrorMessage[code],
-      httpStatus: code === ErrorCodes.IMAGE_TOO_LARGE ? 400 : 422
-    })
-  }
-  return fail(res, err)
+  return fail(res, outgoing)
 }

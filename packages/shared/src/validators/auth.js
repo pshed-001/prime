@@ -52,7 +52,6 @@ export const updateSettingsSchema = z
     baseCurrency: currencyEnum.optional(),
     dailyBudget: z.number().positive().optional().nullable(),
     theme: z.enum(['light', 'dark', 'system']).optional(),
-    aiConsentGiven: z.boolean().optional(),
     mfaEnabled: z.boolean().optional(),
     totpCode: z.string().regex(/^\d{6}$/).optional()
   })
@@ -60,8 +59,23 @@ export const updateSettingsSchema = z
     message: 'At least one setting field must be provided'
   })
 
+// MFA setup/enable require recent password re-authentication (H3). Disabling
+// intentionally keeps the TOTP-only step (totpCodeSchema).
+export const mfaSetupSchema = z.object({
+  password: z.string().min(1, 'Password is required')
+})
+
+export const mfaEnableSchema = z.object({
+  password: z.string().min(1, 'Password is required'),
+  totpCode: z.string().regex(/^\d{6}$/, 'Enter the 6-digit authenticator code')
+})
+
 export const totpCodeSchema = z.object({
   totpCode: z.string().regex(/^\d{6}$/, 'Enter the 6-digit authenticator code')
+})
+
+export const logoutSchema = z.object({
+  tokenFamilyId: z.string().uuid('tokenFamilyId must be a valid UUID').optional().nullable()
 })
 
 export const deleteAccountSchema = z.object({

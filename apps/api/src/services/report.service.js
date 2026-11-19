@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
 import { withRls } from '../lib/rls.js'
 import { serializeRecord } from '../lib/serialize.js'
+import { localMidnightUtc } from '../lib/time.js'
 import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 
 function notFound() {
@@ -10,24 +11,27 @@ function notFound() {
 }
 
 export async function generateReport({ userId, date }) {
-  const baseCurrency =
-    (await prisma.userSettings.findUnique({ where: { userId } }))?.baseCurrency ?? 'NGN'
+  const settings = await prisma.userSettings.findUnique({ where: { userId } })
+  const baseCurrency = settings?.baseCurrency ?? 'NGN'
 
-  const start = new Date(date)
-  start.setUTCHours(0, 0, 0, 0)
-  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000)
+  // Reports use the user's local calendar day (M9), not an assumed UTC day.
+  const [year, month, day] = date.split('-').map(Number)
+  const timeZone = settings?.timezone ?? 'UTC'
+  const start = localMidnightUtc({ year, month, day }, timeZone)
+  const end = localMidnightUtc({ year, month, day: day + 1 }, timeZone)
 
   const expenses = await prisma.expense.findMany({
     where: { userId, deletedAt: null, date: { gte: start, lt: end } }
   })
 
-  let totalIncome = 0
-  let totalExpense = 0
+  // M7: keep Decimal through aggregation; serializeRecord converts at the edge.
+  let totalIncome = new Prisma.Decimal(0)
+  let totalExpense = new Prisma.Decimal(0)
   for (const e of expenses) {
-    if (e.type === 'INCOME') totalIncome += Number(e.amountBase)
-    else totalExpense += Number(e.amountBase)
+    if (e.type === 'INCOME') totalIncome = totalIncome.plus(e.amountBase)
+    else totalExpense = totalExpense.plus(e.amountBase)
   }
-  const netBalance = totalIncome - totalExpense
+  const netBalance = totalIncome.minus(totalExpense)
 
   const existing = await prisma.report.findUnique({
     where: { userId_date: { userId, date: start } }
@@ -45,9 +49,9 @@ export async function generateReport({ userId, date }) {
         userId,
         date: start,
         baseCurrency,
-        totalIncome: new Prisma.Decimal(totalIncome),
-        totalExpense: new Prisma.Decimal(totalExpense),
-        netBalance: new Prisma.Decimal(netBalance),
+        totalIncome,
+        totalExpense,
+        netBalance,
         pdfUrl: null
       }
     })

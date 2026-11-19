@@ -29,7 +29,7 @@ export function todayInTimezone(timezone = 'Africa/Lagos') {
 }
 
 // Local YYYY-MM-DD for an arbitrary instant in the given IANA timezone.
-function dateInTimezone(timezone, date) {
+export function dateInTimezone(timezone, date) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone,
     year: 'numeric',

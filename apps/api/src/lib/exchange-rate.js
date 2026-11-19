@@ -33,7 +33,12 @@ async function fetchFreshRate(fromCurrency, toCurrency) {
 
 export async function getRate({ userId, fromCurrency, toCurrency }) {
   if (fromCurrency === toCurrency) {
-    return { rate: 1, source: 'identity', fetchedAt: new Date(), isEstimate: false }
+    return {
+      rate: new Prisma.Decimal(1),
+      source: 'identity',
+      fetchedAt: new Date(),
+      isEstimate: false
+    }
   }
 
   const fresh = await prisma.exchangeRateSnapshot.findFirst({
@@ -48,7 +53,7 @@ export async function getRate({ userId, fromCurrency, toCurrency }) {
 
   let rate, source, fetchedAt, isEstimate
   if (fresh) {
-    rate = Number(fresh.rate)
+    rate = fresh.rate
     source = fresh.source
     fetchedAt = fresh.fetchedAt
     isEstimate = false
@@ -66,7 +71,7 @@ export async function getRate({ userId, fromCurrency, toCurrency }) {
           source: fetched.source
         }
       })
-      rate = Number(snapshot.rate)
+      rate = snapshot.rate
       source = snapshot.source
       fetchedAt = snapshot.fetchedAt
       isEstimate = false
@@ -76,13 +81,13 @@ export async function getRate({ userId, fromCurrency, toCurrency }) {
         orderBy: { fetchedAt: 'desc' }
       })
       if (stale) {
-        rate = Number(stale.rate)
+        rate = stale.rate
         source = stale.source
         fetchedAt = stale.fetchedAt
         isEstimate = true
       } else {
         // First ever use and API offline: approximate at parity.
-        rate = 1
+        rate = new Prisma.Decimal(1)
         source = 'offline-parity-fallback'
         fetchedAt = new Date()
         isEstimate = true
@@ -99,9 +104,11 @@ export async function convert({ userId, amount, fromCurrency, baseCurrency }) {
     fromCurrency,
     toCurrency: baseCurrency
   })
+  // Keep full Decimal precision through conversion (M7).
+  const rateDecimal = Prisma.Decimal.isDecimal(rate) ? rate : new Prisma.Decimal(rate)
   return {
-    amountBase: new Prisma.Decimal(amount).times(new Prisma.Decimal(rate)),
-    exchangeRate: new Prisma.Decimal(rate),
+    amountBase: new Prisma.Decimal(amount).times(rateDecimal),
+    exchangeRate: rateDecimal,
     rateIsEstimate: isEstimate,
     fetchedAt
   }

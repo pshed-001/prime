@@ -1,0 +1,19 @@
+# Never ship local secrets, caches or native build output into any image.
+.env*
+.env
+.env.*
+**/.env*
+**/.env
+**/.env.*
+node_modules
+**/node_modules
+.git
+.pgdata
+.expo
+**/.expo
+apps/mobile/android
+apps/mobile/ios
+build*
+**/build*
+logs
+**/logs

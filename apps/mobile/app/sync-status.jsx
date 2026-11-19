@@ -33,7 +33,7 @@ export default function SyncStatusScreen() {
   return (
     <View style={styles.flex}>
       <View style={styles.header}>
-        <SyncStatusBar onPress={runOnce} />
+        <SyncStatusBar onPress={() => runOnce()} />
         <Pressable style={styles.sync} onPress={() => runOnce({ manual: true })} disabled={syncing}>
           <Text style={styles.syncText}>{syncing ? 'Syncing...' : 'Sync now'}</Text>
         </Pressable>

@@ -22,9 +22,7 @@
           "useSQLCipher": true
         }
       ],
-      "expo-camera",
       "expo-notifications",
-      "expo-image-picker",
       "expo-dev-client",
       [
         "expo-background-fetch",
@@ -32,7 +30,8 @@
           "maximumBackgroundFetchInterval": 60
         }
       ],
-      "expo-task-manager"
+      "expo-task-manager",
+      "expo-font"
     ],
     "ios": {
       "bundleIdentifier": "com.itgel.prime",
@@ -40,11 +39,9 @@
     },
     "android": {
       "package": "com.itgel.prime",
-      "ndkVersion": "30.0.16248370",
       "permissions": [
         "android.permission.USE_BIOMETRIC",
-        "android.permission.USE_FINGERPRINT",
-        "android.permission.CAMERA"
+        "android.permission.USE_FINGERPRINT"
       ]
     },
     "extra": {

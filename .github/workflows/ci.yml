@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      # prisma.config.ts requires DATABASE_URL even for validate/generate.
+      DATABASE_URL: postgresql://dummy:dummy@127.0.0.1:5432/dummy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Validate and generate Prisma client
+        working-directory: apps/api
+        run: |
+          npx prisma validate
+          npx prisma generate
+
+      - name: Node tests
+        run: npm test
+
+      - name: Validate Docker Compose
+        run: |
+          cp docker/.env.example docker/.env
+          docker compose -f docker/docker-compose.yml config >/dev/null
+
+      - name: Syntax-check plain JS sources
+        run: |
+          find apps/api/src apps/api/prisma packages/shared/src \
+               apps/mobile/lib apps/mobile/store apps/mobile/utils apps/mobile/constants \
+            -type f -name '*.js' -print0 | xargs -0 -n1 node --check

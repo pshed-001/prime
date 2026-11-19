@@ -5,6 +5,34 @@ import { fileURLToPath } from 'node:url'
 
 const level = process.env.NODE_ENV === 'production' ? 'info' : 'debug'
 
+// Query strings and messages can carry verification/reset tokens, MFA codes,
+// passwords and refresh tokens. Redact them at the logging boundary (M3).
+const SENSITIVE_KEYS = new Set([
+  'token', 'code', 'password', 'passwordhash', 'newpassword', 'totpcode',
+  'secret', 'mfasecret', 'apikey', 'api_key', 'key', 'signature',
+  'accesstoken', 'refreshtoken', 'authorization', 'state'
+])
+
+export function redactUrl(value) {
+  if (typeof value !== 'string') return value ?? null
+  const question = value.indexOf('?')
+  if (question === -1) return value
+  const pathname = value.slice(0, question)
+  const params = new URLSearchParams(value.slice(question + 1))
+  for (const key of new Set(params.keys())) {
+    if (SENSITIVE_KEYS.has(key.toLowerCase())) params.set(key, '[REDACTED]')
+  }
+  return `${pathname}?${params.toString()}`
+}
+
+export function redactSensitive(value) {
+  if (typeof value !== 'string') return value
+  return value.replace(
+    /(token|code|password|secret|api[_-]?key|signature|authorization)(["'=:\s]+)([^\s&,"'}]+)/gi,
+    '$1$2[REDACTED]'
+  )
+}
+
 // Logs are persisted to apps/api/logs so they survive restarts (previously
 // the console-only transport dropped everything on process exit).
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -40,7 +68,7 @@ export function httpRequestLogger(req, res, next) {
     const level = durationMs > 3000 ? 'warn' : 'info'
     logger[level]('[http] request', {
       method: req.method,
-      path: req.originalUrl,
+      path: redactUrl(req.originalUrl),
       status: res.statusCode,
       durationMs: Math.round(durationMs * 10) / 10,
       ip: req.ip ?? null,

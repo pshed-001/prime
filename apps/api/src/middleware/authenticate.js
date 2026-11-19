@@ -28,7 +28,12 @@ export function authenticateJWT(req, res, next) {
   }
 
   try {
-    const payload = jwt.verify(token, env.jwtSecret)
+    const payload = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] })
+    // Access and refresh tokens use different secrets AND distinct typ claims;
+    // checking both prevents cross-use even if a secret is misconfigured (M6).
+    if (payload?.typ !== 'access' || !payload.userId) {
+      throw new Error('Unexpected JWT type')
+    }
     req.user = { id: payload.userId, tokenFamilyId: payload.tokenFamilyId }
     return next()
   } catch (error) {

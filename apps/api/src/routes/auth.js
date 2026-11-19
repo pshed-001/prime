@@ -6,6 +6,9 @@ import {
   resetPasswordSchema,
   verifyEmailSchema,
   updateSettingsSchema,
+  logoutSchema,
+  mfaSetupSchema,
+  mfaEnableSchema,
   totpCodeSchema
 } from '@prime/shared'
 import { parse } from '../lib/validate.js'
@@ -30,7 +33,7 @@ router.get('/verify-email', async (req, res) => {
 
 router.post('/login', async (req, res) => {
   const data = parse(loginSchema, req.body)
-  const result = await authService.login(data)
+  const result = await authService.login({ ...data, ipAddress: req.ip })
   return ok(res, result)
 })
 
@@ -47,8 +50,8 @@ router.post('/refresh', async (req, res) => {
 })
 
 router.post('/logout', async (req, res) => {
-  const familyId = req.body?.tokenFamilyId ?? null
-  const result = await authService.logout(req.user.id, familyId)
+  const { tokenFamilyId } = parse(logoutSchema, req.body ?? {})
+  const result = await authService.logout(req.user.id, tokenFamilyId ?? null)
   return ok(res, result)
 })
 
@@ -80,15 +83,16 @@ router.patch('/settings', async (req, res) => {
   return ok(res, result)
 })
 
-// MFA (FR-AUTH-06)
-router.get('/mfa/setup', async (req, res) => {
-  const result = await authService.startMfaSetup(req.user.id)
+// MFA (FR-AUTH-06). Setup and enable require re-entering the password (H3).
+router.post('/mfa/setup', async (req, res) => {
+  const { password } = parse(mfaSetupSchema, req.body)
+  const result = await authService.startMfaSetup(req.user.id, password)
   return ok(res, result)
 })
 
 router.post('/mfa/enable', async (req, res) => {
-  const { totpCode } = parse(totpCodeSchema, req.body)
-  const result = await authService.confirmMfaSetup({ userId: req.user.id, totpCode })
+  const { password, totpCode } = parse(mfaEnableSchema, req.body)
+  const result = await authService.confirmMfaSetup({ userId: req.user.id, password, totpCode })
   return ok(res, result)
 })
 

@@ -1,6 +1,11 @@
 import { Router } from 'express'
 import { z } from 'zod'
-import { createExpenseSchema, updateExpenseSchema, TRANSACTION_TYPES } from '@prime/shared'
+import {
+  createExpenseSchema,
+  updateExpenseSchema,
+  uuidParamSchema,
+  TRANSACTION_TYPES
+} from '@prime/shared'
 import { parse } from '../lib/validate.js'
 import { ok } from '../lib/response.js'
 import * as expenseService from '../services/expense.service.js'
@@ -48,18 +53,21 @@ router.get('/summary/range', async (req, res) => {
 })
 
 router.get('/:id', async (req, res) => {
-  const result = await expenseService.getExpense({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await expenseService.getExpense({ userId: req.user.id, id })
   return ok(res, result)
 })
 
 router.patch('/:id', async (req, res) => {
   const data = parse(updateExpenseSchema, req.body)
-  const result = await expenseService.updateExpense({ userId: req.user.id, id: req.params.id, data })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await expenseService.updateExpense({ userId: req.user.id, id, data })
   return ok(res, result)
 })
 
 router.delete('/:id', async (req, res) => {
-  const result = await expenseService.deleteExpense({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await expenseService.deleteExpense({ userId: req.user.id, id })
   return ok(res, result)
 })
 

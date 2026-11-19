@@ -1,8 +1,12 @@
-# PRIME development stack. Copy .env.example to .env and edit before `up`.
-# Pgbouncer sits in front of Postgres (transaction pooling); the API only
-# ever talks to pgbouncer, never directly to the database.
+# PRIME development/production stack. Copy .env.example to .env and edit before `up`.
+# Pgbouncer sits in front of Postgres (transaction pooling); the API only ever
+# talks to pgbouncer, never directly to the database.
 #
-#   docker compose up --build
+# NODE_ENV is owned by this file: it defaults to production and can be
+# overridden with NODE_ENV=development in docker/.env. The image itself does
+# not bake in a NODE_ENV value.
+#
+#   docker compose -f docker/docker-compose.yml up -d --build
 name: prime
 
 services:
@@ -35,6 +39,7 @@ services:
     environment:
       PGBOUNCER_DB_HOST: postgres
       PGBOUNCER_DB_PORT: "5432"
+      # The rendered [databases] key and dbname both come from POSTGRES_DB.
       PGBOUNCER_DATABASE: ${POSTGRES_DB}
       PGBOUNCER_APP_NAME: prime_app
       PGBOUNCER_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-prime_app_password}
@@ -47,13 +52,29 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # One-shot migration job. Migrations need DDL/owner rights, so this connects
+  # directly to postgres as POSTGRES_USER. The API itself stays on prime_app
+  # through pgbouncer (NOBYPASSRLS) - /health does not verify the database.
+  api-migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    container_name: prime-api-migrate
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    command: ["npx", "prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build:
       context: ..
       dockerfile: docker/Dockerfile.api
     container_name: prime-api
     environment:
-      NODE_ENV: ${NODE_ENV}
+      NODE_ENV: ${NODE_ENV:-production}
       PORT: "3000"
       DATABASE_URL: postgresql://prime_app:${POSTGRES_APP_PASSWORD:-prime_app_password}@pgbouncer:5432/${POSTGRES_DB}
       JWT_SECRET: ${JWT_SECRET}
@@ -64,6 +85,8 @@ services:
     depends_on:
       pgbouncer:
         condition: service_started
+      api-migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
       interval: 15s

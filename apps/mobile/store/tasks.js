@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { getDb } from '../lib/database.js'
 import { repoCreate, repoUpdate, repoSoftDelete, repoApplyServerRecord } from '../lib/repo.js'
+import { getCurrentUserId } from '../lib/session.js'
 import { uuidv7 } from '../utils/uuid.js'
 
 const COLUMNS = {
@@ -23,10 +24,12 @@ export const useTasksStore = create((set, get) => ({
 
   async load() {
     const db = await getDb()
+    const userId = await getCurrentUserId()
     const rows = await db.getAllAsync(
-      `SELECT * FROM tasks WHERE deleted_at IS NULL ORDER BY
+      `SELECT * FROM tasks WHERE user_id = ? AND deleted_at IS NULL ORDER BY
         CASE priority WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
-        due_date ASC`
+        due_date ASC`,
+      userId
     )
     set({ tasks: rows, loaded: true })
   },
@@ -34,7 +37,7 @@ export const useTasksStore = create((set, get) => ({
   async add(input) {
     const record = {
       id: uuidv7(),
-      user_id: 'local-user',
+      user_id: await getCurrentUserId(),
       title: input.title,
       description: input.description ? input.description : '',
       priority: input.priority ?? 'MEDIUM',

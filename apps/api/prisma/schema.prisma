@@ -47,7 +47,6 @@ model UserSettings {
   timezone       String    @default("Africa/Lagos")
   baseCurrency   String    @default("NGN")
   dailyBudget    Decimal?  @db.Decimal(12, 2)
-  aiConsentGiven Boolean   @default(false)
   theme          String    @default("system")
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
@@ -188,6 +187,8 @@ model SyncQueue {
   retries        Int       @default(0)
   deadLettered   Boolean   @default(false)
   lastError      String?
+  // Durable idempotency result (H2/M2). Serialised { status, serverRecord }.
+  result         Json?
   createdAt      DateTime  @default(now())
   syncedAt       DateTime?
   user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)

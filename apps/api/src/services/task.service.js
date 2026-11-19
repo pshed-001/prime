@@ -6,7 +6,8 @@ import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 
 export async function createTask({ userId, data }) {
   const task = await prisma.task.create({
-    data: { userId, ...data, id: data.id ?? uuidv7() }
+    // Authenticated identity wins over anything the client echoed back (H2).
+    data: { ...data, id: data.id ?? uuidv7(), userId }
   })
   return serializeRecord(task)
 }
@@ -49,7 +50,7 @@ export async function updateTask({ userId, id, data }) {
 
   const task = await prisma.task.update({
     where: { id },
-    data: { ...data, version: { increment: 1 } }
+    data: { ...data, userId, version: { increment: 1 } }
   })
   return serializeRecord(task)
 }

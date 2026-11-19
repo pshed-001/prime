@@ -3,6 +3,7 @@ import { z } from 'zod'
 import {
   createTaskSchema,
   updateTaskSchema,
+  uuidParamSchema,
   PRIORITIES,
   TASK_STATUSES
 } from '@prime/shared'
@@ -36,18 +37,21 @@ router.post('/', async (req, res) => {
 })
 
 router.get('/:id', async (req, res) => {
-  const result = await taskService.getTask({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await taskService.getTask({ userId: req.user.id, id })
   return ok(res, result)
 })
 
 router.patch('/:id', async (req, res) => {
   const data = parse(updateTaskSchema, req.body)
-  const result = await taskService.updateTask({ userId: req.user.id, id: req.params.id, data })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await taskService.updateTask({ userId: req.user.id, id, data })
   return ok(res, result)
 })
 
 router.delete('/:id', async (req, res) => {
-  const result = await taskService.deleteTask({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await taskService.deleteTask({ userId: req.user.id, id })
   return ok(res, result)
 })
 

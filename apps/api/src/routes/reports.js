@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { z } from 'zod'
+import { uuidParamSchema } from '@prime/shared'
 import { ok } from '../lib/response.js'
 import { parse } from '../lib/validate.js'
 import * as reportService from '../services/report.service.js'
@@ -28,7 +29,8 @@ router.post('/generate', async (req, res) => {
 })
 
 router.get('/:id', async (req, res) => {
-  const result = await reportService.getReport({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await reportService.getReport({ userId: req.user.id, id })
   return ok(res, result)
 })
 

@@ -168,19 +168,6 @@ export default function SettingsScreen() {
         </View>
       </Section>
 
-      <Section styles={styles} title="Privacy">
-        <View style={styles.row}>
-          <View style={styles.middle}>
-            <Text style={styles.rowText}>Allow AI features</Text>
-            <Text style={styles.caption}>Enables intelligent suggestions (HIPA-compliant).</Text>
-          </View>
-          <Switch
-            value={settings.aiConsentGiven}
-            onValueChange={(v) => settings.update({ aiConsentGiven: v })}
-          />
-        </View>
-      </Section>
-
       <Section styles={styles} title="Sync">
         {deadLettered > 0 ? (
           <>

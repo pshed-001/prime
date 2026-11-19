@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import axios from 'axios'
 import * as SecureStore from 'expo-secure-store'
 import { apiClient, unwrap, BASE_URL } from '../lib/api.js'
+import { setCurrentUserId } from '../lib/session.js'
 
 const SECURE_STORE_OPTIONS = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY
@@ -13,20 +14,29 @@ export async function isBiometricEnabled() {
   return (await SecureStore.getItemAsync(BIOMETRIC_KEY, SECURE_STORE_OPTIONS)) === '1'
 }
 
-// Wipe device data for the signed-out account so a later login on the same
-// device never leaks the previous user's records (logout completeness).
+// Wipe device data so a later login on the same device never leaks the
+// previous user's records (logout completeness). Also called at the start of
+// login/register (H1) so a stale session cannot contaminate a new account.
 async function clearLocalSession() {
+  await SecureStore.deleteItemAsync('prime_access_token', SECURE_STORE_OPTIONS)
+  await SecureStore.deleteItemAsync('prime_refresh_token', SECURE_STORE_OPTIONS)
+  // Biometric unlock belongs to the previous signed-in user (M9).
+  await SecureStore.deleteItemAsync(BIOMETRIC_KEY, SECURE_STORE_OPTIONS)
+  await setCurrentUserId(null)
+
   const { clearDatabase } = await import('../lib/database.js')
   await clearDatabase()
   const { useExpensesStore } = await import('./expenses.js')
   const { useAssetsStore } = await import('./assets.js')
   const { useTasksStore } = await import('./tasks.js')
+  const { useSettingsStore } = await import('./settings.js')
   useExpensesStore.setState({ expenses: [], loaded: false })
   useAssetsStore.setState({ assets: [], loaded: false })
   useTasksStore.setState({ tasks: [], loaded: false })
+  await useSettingsStore.getState().reset()
 }
 
-export const useAuthStore = create((set, get) => ({
+export const useAuthStore = create((set) => ({
   user: null,
   hasSession: false,
   loading: true,
@@ -39,7 +49,9 @@ export const useAuthStore = create((set, get) => ({
     }
     try {
       const res = await apiClient.get('/auth/me')
-      set({ user: unwrap(res), hasSession: true, loading: false })
+      const user = unwrap(res)
+      await setCurrentUserId(user?.id ?? null)
+      set({ user, hasSession: true, loading: false })
       return true
     } catch (err) {
       // Only drop local data when the token is genuinely rejected (not on a
@@ -53,17 +65,21 @@ export const useAuthStore = create((set, get) => ({
   },
 
   async login(email, password) {
+    // Start from a clean device state before authenticating as someone new.
+    await clearLocalSession()
     const res = await apiClient.post('/auth/login', { email, password })
     const { accessToken, refreshToken, user } = res.data.data
     await SecureStore.setItemAsync('prime_access_token', accessToken, SECURE_STORE_OPTIONS)
     await SecureStore.setItemAsync('prime_refresh_token', refreshToken, SECURE_STORE_OPTIONS)
-    set({ user, hasSession: true })
+    await setCurrentUserId(user?.id ?? null)
+    set({ user, hasSession: true, loading: false })
     return user
   },
 
   async register(payload) {
     // Contract (shared registerSchema): email, password, confirmPassword,
     // timezone, baseCurrency, privacyAccepted.
+    await clearLocalSession()
     const res = await apiClient.post('/auth/register', payload)
     return res.data.data
   },
@@ -95,17 +111,13 @@ export const useAuthStore = create((set, get) => ({
     } catch {
       // Offline or expired token - local sign-out still proceeds.
     }
-    await SecureStore.deleteItemAsync('prime_access_token', SECURE_STORE_OPTIONS)
-    await SecureStore.deleteItemAsync('prime_refresh_token', SECURE_STORE_OPTIONS)
     await clearLocalSession()
     set({ user: null, hasSession: false })
   },
 
-  // Called by the API client when a refresh fails; the token is already dead
-  // so there is nothing to revoke server-side.
+  // Called by the API client when a refresh fails or a session is forbidden;
+  // the token is already dead so there is nothing to revoke server-side.
   async sessionExpired() {
-    await SecureStore.deleteItemAsync('prime_access_token', SECURE_STORE_OPTIONS)
-    await SecureStore.deleteItemAsync('prime_refresh_token', SECURE_STORE_OPTIONS)
     await clearLocalSession()
     set({ user: null, hasSession: false })
   },

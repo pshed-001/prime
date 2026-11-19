@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { createAssetSchema, updateAssetSchema } from '@prime/shared'
+import { createAssetSchema, updateAssetSchema, uuidParamSchema } from '@prime/shared'
 import { parse } from '../lib/validate.js'
 import { ok } from '../lib/response.js'
 import * as assetService from '../services/asset.service.js'
@@ -23,18 +23,21 @@ router.get('/net-worth', async (req, res) => {
 })
 
 router.get('/:id', async (req, res) => {
-  const result = await assetService.getAsset({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await assetService.getAsset({ userId: req.user.id, id })
   return ok(res, result)
 })
 
 router.patch('/:id', async (req, res) => {
   const data = parse(updateAssetSchema, req.body)
-  const result = await assetService.updateAsset({ userId: req.user.id, id: req.params.id, data })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await assetService.updateAsset({ userId: req.user.id, id, data })
   return ok(res, result)
 })
 
 router.delete('/:id', async (req, res) => {
-  const result = await assetService.deleteAsset({ userId: req.user.id, id: req.params.id })
+  const { id } = parse(uuidParamSchema, req.params)
+  const result = await assetService.deleteAsset({ userId: req.user.id, id })
   return ok(res, result)
 })
 

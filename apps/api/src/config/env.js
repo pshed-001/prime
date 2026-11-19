@@ -24,18 +24,12 @@ export const env = {
     timeCost: Number(process.env.ARGON2_TIME_COST ?? 3),
     parallelism: Number(process.env.ARGON2_PARALLELISM ?? 4)
   },
-  qwenApiUrl:
-    process.env.QWEN_API_URL ??
-    'https://api-inference.huggingface.co/models/Qwen/Qwen2.5-VL-7B-Instruct',
-  qwenApiKey: process.env.QWEN_API_KEY ?? '',
   exchangeRateApiUrl: process.env.EXCHANGE_RATE_API_URL ?? 'https://open.er-api.com/v6/latest',
   exchangeRateApiKey: process.env.EXCHANGE_RATE_API_KEY ?? '',
   rateLimit: {
     windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS ?? 900000),
     max: Number(process.env.RATE_LIMIT_MAX ?? 100)
   },
-  aiRateLimitPerHour: Number(process.env.AI_RATE_LIMIT_PER_HOUR ?? 30),
-  maxAiAmountNgn: Number(process.env.MAX_AI_AMOUNT_NGN ?? 10_000_000),
   emailFrom: process.env.EMAIL_FROM ?? 'noreply@prime.itgel.com',
   emailApiKey: process.env.EMAIL_API_KEY ?? '',
   corsOrigins: (process.env.CORS_ORIGINS ?? 'http://localhost:8081')
@@ -48,4 +42,11 @@ export const env = {
     .filter(Boolean),
   appScheme: process.env.APP_SCHEME ?? 'prime',
   privacyPolicyUrl: process.env.PRIVACY_POLICY_URL ?? 'https://itgel.com/privacy'
+}
+
+// Access and refresh JWTs must use independent secrets, otherwise a refresh
+// token could be replayed as an access token (H6). Fail at boot, not per call.
+// In non-production both values may be absent (placeholders) - that is fine.
+if (env.jwtSecret && env.jwtRefreshSecret && env.jwtSecret === env.jwtRefreshSecret) {
+  throw new Error('JWT_SECRET and JWT_REFRESH_SECRET must be different secrets')
 }

@@ -7,7 +7,7 @@ const sourceEnum = z.enum(SOURCES)
 
 export const createTaskSchema = z.object({
   id: z.string().uuid('id must be a valid UUID'),
-  title: z.string().min(1, 'Title is required').max(200, 'Title too long'),
+  title: z.string().trim().min(1, 'Title is required').max(200, 'Title too long'),
   description: z.string().max(2000).optional().nullable(),
   priority: priorityEnum.default('MEDIUM'),
   status: statusEnum.default('PENDING'),

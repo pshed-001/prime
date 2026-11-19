@@ -2,7 +2,7 @@ import { v7 as uuidv7 } from 'uuid'
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
 import { withRls } from '../lib/rls.js'
-import { convert, getRate } from '../lib/exchange-rate.js'
+import { convert } from '../lib/exchange-rate.js'
 import { serializeRecord } from '../lib/serialize.js'
 import { AppError, ErrorCodes, ErrorMessage } from '../lib/errors.js'
 import { ASSET_CATEGORIES } from '@prime/shared'
@@ -17,14 +17,15 @@ async function getBaseCurrency(userId) {
 }
 
 async function computeBaseValue({ userId, value, currency, baseCurrency }) {
+  const decimalValue = new Prisma.Decimal(value)
   if (currency === baseCurrency) {
     return {
-      valueBase: new Prisma.Decimal(value),
+      valueBase: decimalValue,
       exchangeRate: new Prisma.Decimal(1),
       rateIsEstimate: false
     }
   }
-  const conv = await convert({ userId, amount: value, fromCurrency: currency, baseCurrency })
+  const conv = await convert({ userId, amount: decimalValue, fromCurrency: currency, baseCurrency })
   return {
     valueBase: conv.amountBase,
     exchangeRate: conv.exchangeRate,
@@ -41,7 +42,8 @@ export async function createAsset({ userId, data }) {
     baseCurrency
   })
   const asset = await prisma.asset.create({
-    data: { userId, ...data, ...conv, id: data.id ?? uuidv7() }
+    // Authenticated identity wins over echoed client fields (H2).
+    data: { ...data, ...conv, id: data.id ?? uuidv7(), userId }
   })
   return serializeRecord(asset)
 }
@@ -69,11 +71,16 @@ export async function updateAsset({ userId, id, data }) {
 
   const next = { ...data }
   const baseCurrency = await getBaseCurrency(userId)
-  if (next.value && next.currency) {
+  // M8: fall back to the stored currency, and recompute whenever value changes.
+  const currency = next.currency ?? existing.currency
+  const valueChanged = next.value !== undefined
+  const currencyChanged = next.currency !== undefined && next.currency !== existing.currency
+
+  if (valueChanged || currencyChanged || currency !== baseCurrency) {
     const conv = await computeBaseValue({
       userId,
-      value: next.value,
-      currency: next.currency,
+      value: next.value ?? existing.value,
+      currency,
       baseCurrency
     })
     next.valueBase = conv.valueBase
@@ -89,7 +96,7 @@ export async function updateAsset({ userId, id, data }) {
   const asset = await withRls(async (tx) => {
     const updated = await tx.asset.update({
       where: { id },
-      data: { ...next, version: { increment: 1 } }
+      data: { ...next, userId, version: { increment: 1 } }
     })
     await tx.auditLog.create({
       data: {
@@ -98,8 +105,8 @@ export async function updateAsset({ userId, id, data }) {
         tableName: 'assets',
         recordId: id,
         operation: 'UPDATE',
-        changedFields,
-        previousValues
+        changedFields: serializeRecord(changedFields),
+        previousValues: serializeRecord(previousValues)
       }
     })
     return updated
@@ -140,13 +147,17 @@ export async function netWorth(userId) {
   })
 
   const estimatedAssets = []
-  let netWorth = 0
-  const breakdown = Object.fromEntries(ASSET_CATEGORIES.map((c) => [c, 0]))
+  // M7: Decimal arithmetic all the way to serializeRecord().
+  let total = new Prisma.Decimal(0)
+  const breakdown = Object.fromEntries(
+    ASSET_CATEGORIES.map((c) => [c, new Prisma.Decimal(0)])
+  )
   let isEstimated = false
 
   for (const asset of assets) {
-    let valueBase = Number(asset.valueBase)
+    const valueBase = new Prisma.Decimal(asset.valueBase)
     let estimated = asset.rateIsEstimate
+    let rateAgeHours = null
 
     if (!asset.rateIsEstimate && asset.currency !== baseCurrency) {
       // Re-check staleness against the snapshot age (design doc 10.5).
@@ -154,36 +165,32 @@ export async function netWorth(userId) {
         where: { userId, fromCurrency: asset.currency, toCurrency: baseCurrency },
         orderBy: { fetchedAt: 'desc' }
       })
-      if (!snapshot || Date.now() - snapshot.fetchedAt.getTime() > 24 * 60 * 60 * 1000) {
-        estimated = true
+      if (snapshot) {
+        rateAgeHours = Math.round((Date.now() - snapshot.fetchedAt.getTime()) / 3_600_000)
       }
+      if (!snapshot || rateAgeHours > 24) estimated = true
     }
 
     if (estimated) {
       estimatedAssets.push({
         id: asset.id,
         name: asset.name,
-        rateAgeHours: asset.exchangeRate ? snapshotAgeHours(asset) : null
+        rateAgeHours: asset.exchangeRate ? rateAgeHours : null
       })
+      isEstimated = true
     }
 
-    breakdown[asset.category] = Math.round(((breakdown[asset.category] ?? 0) + valueBase) * 100) / 100
-    netWorth += valueBase
-    if (estimated) isEstimated = true
+    breakdown[asset.category] = (breakdown[asset.category] ?? new Prisma.Decimal(0)).plus(valueBase)
+    total = total.plus(valueBase)
   }
 
   return serializeRecord({
     baseCurrency,
-    netWorth: Math.round(netWorth * 100) / 100,
+    netWorth: total,
     isEstimated,
     estimatedAssets,
     breakdown
   })
-}
-
-function snapshotAgeHours(asset) {
-  // Falls back to the fetchedAt recorded on any recent snapshot for the pair.
-  return asset.fetchedAt ? Math.round((Date.now() - new Date(asset.fetchedAt).getTime()) / 3_600_000) : null
 }
 
 // Recomputes valueBase/exchangeRate of every non-deleted asset for the new

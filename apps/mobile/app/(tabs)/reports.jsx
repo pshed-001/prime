@@ -3,6 +3,7 @@ import { FlatList, Pressable, StyleSheet, Text, View, Share } from 'react-native
 import { SyncStatusBar } from '../../components/SyncStatusBar.jsx'
 import { CurrencyText } from '../../components/CurrencyText.jsx'
 import { getDb } from '../../lib/database.js'
+import { getCurrentUserId } from '../../lib/session.js'
 import { generatePreviousDayReport } from '../../lib/midnight.js'
 import { useSyncStore } from '../../store/sync.js'
 import { radii, spacing, useTheme } from '../../constants/theme.js'
@@ -16,8 +17,10 @@ export default function ReportsScreen() {
 
   async function load() {
     const db = await getDb()
+    const userId = await getCurrentUserId()
     const rows = await db.getAllAsync(
-      'SELECT * FROM reports ORDER BY date DESC'
+      'SELECT * FROM reports WHERE user_id = ? ORDER BY date DESC',
+      userId
     )
     setReports(rows)
   }

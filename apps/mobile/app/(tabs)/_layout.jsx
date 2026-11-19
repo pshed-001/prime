@@ -25,10 +25,6 @@ export default function TabsLayout() {
         options={{ title: 'Dashboard', tabBarIcon: tabIcon('speedometer-outline') }}
       />
       <Tabs.Screen
-        name="live"
-        options={{ title: 'Markets', tabBarIcon: tabIcon('trending-up-outline') }}
-      />
-      <Tabs.Screen
         name="expenses"
         options={{ title: 'Records', tabBarIcon: tabIcon('receipt-outline') }}
       />

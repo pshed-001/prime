@@ -34,7 +34,8 @@ export default function LoginScreen() {
     setBusy(true)
     try {
       await login(email.trim().toLowerCase(), password)
-      router.replace('/(tabs)')
+      // The root layout owns post-authentication routing (including biometric
+      // re-gating); do not navigate from this screen.
     } catch (err) {
       const code = err?.response?.data?.code
       const status = err?.response?.status

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { getDb } from '../lib/database.js'
 import { repoCreate, repoUpdate, repoSoftDelete, repoApplyServerRecord } from '../lib/repo.js'
+import { getCurrentUserId } from '../lib/session.js'
 import { uuidv7 } from '../utils/uuid.js'
 import { useSettingsStore } from './settings.js'
 
@@ -29,8 +30,10 @@ export const useExpensesStore = create((set, get) => ({
 
   async load() {
     const db = await getDb()
+    const userId = await getCurrentUserId()
     const rows = await db.getAllAsync(
-      'SELECT * FROM expenses WHERE deleted_at IS NULL ORDER BY date DESC'
+      'SELECT * FROM expenses WHERE user_id = ? AND deleted_at IS NULL ORDER BY date DESC',
+      userId
     )
     set({ expenses: rows, loaded: true })
   },
@@ -39,7 +42,7 @@ export const useExpensesStore = create((set, get) => ({
     const base = useSettingsStore.getState().baseCurrency
     const record = {
       id: uuidv7(),
-      user_id: 'local-user',
+      user_id: await getCurrentUserId(),
       amount: input.amount,
       currency: input.currency,
       amount_base: input.currency === base ? input.amount : input.amountBase ?? input.amount,

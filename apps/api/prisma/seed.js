@@ -1,5 +1,10 @@
-// Seed script - run with: DATABASE_URL=<owner-url> pnpm --filter api seed
+// Seed script - run with: DATABASE_URL=<owner-url> npm --filter api run seed
 // Guard: never runs outside development (design doc 10.5).
+//
+// DEVELOPMENT-ONLY CREDENTIALS (L2): the passwords below are public demo
+// fixtures. They are intentionally weak-looking, must never be reused in any
+// deployed environment, and the guard above is the only thing that allows
+// them to be created. Never copy these values into .env or client builds.
 if (process.env.NODE_ENV !== 'development') {
   console.error('ERROR: Seed must only run in development environment')
   process.exit(1)
@@ -168,7 +173,10 @@ async function main() {
     })
   }
 
-  console.log('Seed complete: dev@prime.itgel.com (DevPass@123!) and test@prime.itgel.com (TestPass@123!)')
+  console.log(
+    'Development-only seed complete (DO NOT USE IN PRODUCTION): ' +
+      'dev@prime.itgel.com (DevPass@123!) and test@prime.itgel.com (TestPass@123!)'
+  )
 }
 
 main().catch(console.error).finally(() => prisma.$disconnect())

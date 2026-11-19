@@ -1,4 +1,4 @@
-import { logger } from './logger.js'
+import { logger, redactSensitive } from './logger.js'
 
 export class AppError extends Error {
   constructor(code, message, { status = 500, details = null, data = null } = {}) {
@@ -34,12 +34,6 @@ export const ErrorCodes = {
   REPORT_ALREADY_EXISTS: 'REPORT_ALREADY_EXISTS',
   GONE: 'GONE',
   VALIDATION_FAILED: 'VALIDATION_FAILED',
-  // AI
-  IMAGE_TOO_LARGE: 'IMAGE_TOO_LARGE',
-  INVALID_IMAGE_FORMAT: 'INVALID_IMAGE_FORMAT',
-  AI_PARSE_FAILED: 'AI_PARSE_FAILED',
-  JOB_NOT_FOUND: 'JOB_NOT_FOUND',
-  AI_RATE_LIMIT_EXCEEDED: 'AI_RATE_LIMIT_EXCEEDED',
   // Server
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   SERVICE_UNAVAILABLE: 'SERVICE_UNAVAILABLE'
@@ -73,12 +67,6 @@ export const ErrorMessage = {
   [ErrorCodes.REPORT_ALREADY_EXISTS]: 'A report for this date already exists.',
   [ErrorCodes.GONE]: 'This record has been deleted.',
   [ErrorCodes.VALIDATION_FAILED]: 'Validation failed.',
-  [ErrorCodes.IMAGE_TOO_LARGE]: 'Image must be smaller than 10MB.',
-  [ErrorCodes.INVALID_IMAGE_FORMAT]: 'Only JPEG and PNG images are accepted.',
-  [ErrorCodes.AI_PARSE_FAILED]:
-    'Could not extract financial data from this image. Please enter the data manually.',
-  [ErrorCodes.JOB_NOT_FOUND]: 'This scan job was not found or has expired.',
-  [ErrorCodes.AI_RATE_LIMIT_EXCEEDED]: 'You have reached the limit of 30 AI scans per hour.',
   [ErrorCodes.INTERNAL_ERROR]: 'Something went wrong. Please try again.',
   [ErrorCodes.SERVICE_UNAVAILABLE]:
     'The service is temporarily unavailable. Please try again shortly.'
@@ -105,11 +93,6 @@ export const ErrorStatus = {
   [ErrorCodes.REPORT_ALREADY_EXISTS]: 409,
   [ErrorCodes.GONE]: 410,
   [ErrorCodes.VALIDATION_FAILED]: 422,
-  [ErrorCodes.IMAGE_TOO_LARGE]: 400,
-  [ErrorCodes.INVALID_IMAGE_FORMAT]: 400,
-  [ErrorCodes.AI_PARSE_FAILED]: 400,
-  [ErrorCodes.JOB_NOT_FOUND]: 404,
-  [ErrorCodes.AI_RATE_LIMIT_EXCEEDED]: 429,
   [ErrorCodes.INTERNAL_ERROR]: 500,
   [ErrorCodes.SERVICE_UNAVAILABLE]: 503
 }
@@ -120,7 +103,7 @@ export function detectPrismaFriendlyError(error) {
     const dbUnavailable =
       error.name === 'PrismaClientInitializationError' ||
       !!(error?.message && /ECONNREFUSED|connect|can't reach database|P1001/i.test(error.message))
-    logger.error('[prisma] error', { name: error.name, message: error.message })
+    logger.error('[prisma] error', { name: error.name, message: redactSensitive(error.message) })
     throw new AppError(
       dbUnavailable ? ErrorCodes.SERVICE_UNAVAILABLE : ErrorCodes.INTERNAL_ERROR,
       dbUnavailable
@@ -132,4 +115,13 @@ export function detectPrismaFriendlyError(error) {
     )
   }
   return error
+}
+
+// Single source of truth for the HTTP status that fail() will send, so logs
+// never claim 200 for a failed request.
+export function getResponseStatus(error, fallbackStatus = 500) {
+  if (error?.httpStatus) return error.httpStatus
+  if (error?.status && error.status >= 400 && error.status < 600) return error.status
+  if (error?.code && ErrorStatus[error.code]) return ErrorStatus[error.code]
+  return fallbackStatus >= 400 && fallbackStatus < 600 ? fallbackStatus : 500
 }
