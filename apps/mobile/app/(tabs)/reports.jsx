@@ -1,19 +1,37 @@
 import { useEffect, useMemo, useState } from 'react'
-import { FlatList, Pressable, StyleSheet, Text, View, Share } from 'react-native'
+import { Alert, FlatList, Pressable, StyleSheet, Text, View, Share } from 'react-native'
+import DateTimePicker from '@react-native-community/datetimepicker'
+import { File } from 'expo-file-system'
 import { SyncStatusBar } from '../../components/SyncStatusBar.jsx'
 import { CurrencyText } from '../../components/CurrencyText.jsx'
 import { getDb } from '../../lib/database.js'
 import { getCurrentUserId } from '../../lib/session.js'
-import { generatePreviousDayReport } from '../../lib/midnight.js'
+import { generateReportForDate } from '../../lib/midnight.js'
+import { useSettingsStore } from '../../store/settings.js'
 import { useSyncStore } from '../../store/sync.js'
+import { previousDayInTimezone, todayInTimezone } from '../../utils/format.js'
 import { radii, spacing, useTheme } from '../../constants/theme.js'
+
+// The picker works in local calendar days; the generator validates against the
+// app timezone. Both produce YYYY-MM-DD strings, so no UTC conversion is needed.
+function toDateString(date) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
 
 export default function ReportsScreen() {
   const refreshCounts = useSyncStore((s) => s.refreshCounts)
+  const timezone = useSettingsStore((s) => s.timezone)
   const colors = useTheme()
   const styles = useMemo(() => createStyles(colors), [colors])
   const [reports, setReports] = useState([])
   const [generating, setGenerating] = useState(false)
+  const [selectedDate, setSelectedDate] = useState(() =>
+    previousDayInTimezone(useSettingsStore.getState().timezone)
+  )
+  const [showPicker, setShowPicker] = useState(false)
 
   async function load() {
     const db = await getDb()
@@ -33,28 +51,72 @@ export default function ReportsScreen() {
   async function generate() {
     setGenerating(true)
     try {
-      await generatePreviousDayReport()
+      const result = await generateReportForDate(selectedDate)
       await load()
+      Alert.alert(
+        'Report ready',
+        result.repaired
+          ? `${selectedDate} already had a report. Its PDF was regenerated and is ready to share.`
+          : result.created
+            ? `Report for ${selectedDate} generated.`
+            : `Report for ${selectedDate} was already generated.`
+      )
+    } catch (err) {
+      Alert.alert('Report not generated', err?.message ?? 'Choose an earlier date and try again.')
     } finally {
       setGenerating(false)
     }
   }
 
   async function share(item) {
+    let exists = false
     try {
-      await Share.share({ title: `PRIME report ${item.date}`, url: item.pdf_path ?? item.date })
+      exists = new File(item.pdf_path).exists
     } catch {
-      // sharing dismissed
+      exists = false
     }
+    if (!exists) {
+      Alert.alert(
+        'PDF unavailable',
+        'This report PDF is missing. Generate the report again to recreate it, then share it.'
+      )
+      return
+    }
+    try {
+      await Share.share({ title: `PRIME report ${item.date}`, url: item.pdf_path })
+    } catch (err) {
+      if (err?.type !== 'dismissed') {
+        Alert.alert('Could not share', 'The PDF could not be opened by another app.')
+      }
+    }
+  }
+
+  function onDateChange(_event, picked) {
+    if (!picked) return
+    const next = toDateString(picked)
+    setSelectedDate(next)
+    setShowPicker(false)
   }
 
   return (
     <View style={styles.flex}>
       <View style={styles.header}>
         <SyncStatusBar onPress={load} />
+        <Pressable style={styles.dateButton} onPress={() => setShowPicker(true)}>
+          <Text style={styles.dateButtonText}>Report date: {selectedDate}</Text>
+        </Pressable>
+        {showPicker ? (
+          <DateTimePicker
+            mode="date"
+            display="default"
+            value={new Date(`${selectedDate}T12:00:00`)}
+            maximumDate={new Date(`${todayInTimezone(timezone)}T23:59:59`)}
+            onChange={onDateChange}
+          />
+        ) : null}
         <Pressable style={styles.generate} onPress={generate} disabled={generating}>
           <Text style={styles.generateText}>
-            {generating ? 'Generating...' : 'Generate yesterday report'}
+            {generating ? 'Generating...' : `Generate report for ${selectedDate}`}
           </Text>
         </Pressable>
       </View>
@@ -93,6 +155,16 @@ const createStyles = (colors) =>
   StyleSheet.create({
     flex: { flex: 1, backgroundColor: colors.background },
     header: { padding: spacing.lg },
+    dateButton: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.md,
+      alignItems: 'center',
+      paddingVertical: 10,
+      marginTop: spacing.sm,
+      backgroundColor: colors.surface
+    },
+    dateButtonText: { color: colors.textPrimary, fontWeight: '600', fontSize: 14 },
     generate: {
       backgroundColor: colors.secondary,
       borderRadius: radii.md,

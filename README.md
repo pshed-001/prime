@@ -245,7 +245,14 @@ image builds and APK builds are not part of CI.
 - Deletes are soft deletes plus a `tombstone` row; tombstones always win.
 - Sync idempotency results are stored in `sync_queue.result`, so a replay after
   a restart does not apply the same mutation twice.
-- Daily reports for the previous day are generated on-device at 00:01.
+- While the app is active, pending changes are retried every 15 seconds; an
+  explicit **Sync now** also resurrects dead-lettered changes.
+- Daily reports are generated on-device (foreground/background/manual). The
+  Reports screen has a date picker so any past day can be generated or
+  re-exported; PDFs are copied to stable document storage.
+- Biometric unlock is scoped to the signed-in account. Choose **Every launch**,
+  **After 15 minutes**, or **After 1 hour** in Settings → Security. The password
+  fallback verifies credentials in place and keeps offline data intact.
 
 ---
 

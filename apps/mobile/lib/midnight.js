@@ -11,11 +11,16 @@ import * as Print from 'expo-print'
 import * as Notifications from 'expo-notifications'
 import * as BackgroundFetch from 'expo-background-fetch'
 import * as TaskManager from 'expo-task-manager'
-import { File } from 'expo-file-system'
+import { Directory, File, Paths } from 'expo-file-system'
 import { getDb } from './database.js'
 import { getCurrentUserId } from './session.js'
 import { uuidv7 } from '../utils/uuid.js'
-import { previousDayInTimezone, dateInTimezone } from '../utils/format.js'
+import {
+  previousDayInTimezone,
+  dateInTimezone,
+  todayInTimezone,
+  isValidReportDate
+} from '../utils/format.js'
 import { useSettingsStore } from '../store/settings.js'
 
 const REPORT_TASK = 'prime-daily-report'
@@ -34,12 +39,13 @@ function escapeHtml(value) {
   )
 }
 
-async function computeReport(db, reportDate, timezone) {
+async function computeReport(db, reportDate, timezone, userId) {
   // Server expense dates may be UTC ("...Z") while local records carry an
   // offset. Convert every instant to the configured timezone and bucket by the
   // resulting calendar day instead of trusting substr(date, 1, 10).
   const rows = await db.getAllAsync(
-    'SELECT type, amount_base, date FROM expenses WHERE deleted_at IS NULL'
+    'SELECT type, amount_base, date FROM expenses WHERE user_id = ? AND deleted_at IS NULL',
+    userId
   )
   let totalIncome = 0
   let totalExpense = 0
@@ -81,26 +87,81 @@ async function renderPdf(report, date) {
   return uri
 }
 
-export async function generatePreviousDayReport(checkDate = new Date(), reportUserId = null) {
+async function fileExists(uri) {
+  if (!uri) return false
+  try {
+    return new File(uri).exists
+  } catch {
+    return false
+  }
+}
+
+// expo-print writes to a temporary cache file that the OS may evict. Copying
+// into document storage keeps reports from older days exportable later. A
+// unique destination also prevents two concurrent triggers from deleting each
+// other's PDF when they race for the same (user, date).
+async function persistPdf(uri, reportDate, userId, id) {
+  try {
+    const dir = new Directory(Paths.document, 'Reports')
+    if (!dir.exists) dir.create({ intermediates: true, idempotent: true })
+    const destination = new File(dir, `${userId}-${reportDate}-${id}.pdf`)
+    await new File(uri).copy(destination, { overwrite: true })
+    return destination.uri
+  } catch {
+    return uri // still shareable immediately if stable storage is unavailable
+  }
+}
+
+export async function generateReportForDate(reportDate, reportUserId = null) {
+  if (!isValidReportDate(reportDate)) {
+    throw new Error('Choose a valid report date in YYYY-MM-DD format.')
+  }
   const settings = useSettingsStore.getState()
-  const reportDate = previousDayInTimezone(settings.timezone, checkDate)
+  if (reportDate > todayInTimezone(settings.timezone)) {
+    throw new Error('Reports can only be generated for today or an earlier date.')
+  }
   const userId = reportUserId ?? (await getCurrentUserId())
 
   const db = await getDb()
+  const id = uuidv7()
   const existing = await db.getFirstAsync(
-    'SELECT id FROM reports WHERE user_id = ? AND date = ?',
+    'SELECT id, pdf_path FROM reports WHERE user_id = ? AND date = ?',
     userId,
     reportDate
   )
-  if (existing) return null // already generated - idempotent
 
-  const summary = await computeReport(db, reportDate, settings.timezone)
-  const pdfPath = await renderPdf(
-    { ...summary, baseCurrency: settings.baseCurrency },
-    reportDate
-  )
+  // Older reports may point at an evicted cache file. Regenerate the PDF in
+  // stable storage so previously generated days stay exportable.
+  if (existing && (await fileExists(existing.pdf_path))) {
+    return { id: existing.id, created: false }
+  }
 
-  const id = uuidv7()
+  const summary = await computeReport(db, reportDate, settings.timezone, userId)
+  const rendered = await renderPdf({ ...summary, baseCurrency: settings.baseCurrency }, reportDate)
+  const pdfPath = await persistPdf(rendered, reportDate, userId, id)
+
+  if (existing) {
+    await db.runAsync(
+      `UPDATE reports
+       SET pdf_path = ?, total_income = ?, total_expense = ?, net_balance = ?
+       WHERE id = ?`,
+      pdfPath,
+      summary.totalIncome,
+      summary.totalExpense,
+      summary.netBalance,
+      existing.id
+    )
+    if (existing.pdf_path && existing.pdf_path !== pdfPath) {
+      try {
+        const old = new File(existing.pdf_path)
+        if (old.exists) await old.delete()
+      } catch {
+        // best effort
+      }
+    }
+    return { id: existing.id, created: false, repaired: true }
+  }
+
   // Atomic idempotency: two triggers (foreground + manual/background) cannot
   // both insert a report for the same (user, date).
   const result = await db.runAsync(
@@ -125,7 +186,12 @@ export async function generatePreviousDayReport(checkDate = new Date(), reportUs
     } catch {
       // best effort
     }
-    return null
+    const winner = await db.getFirstAsync(
+      'SELECT id FROM reports WHERE user_id = ? AND date = ?',
+      userId,
+      reportDate
+    )
+    return { id: winner?.id ?? null, created: false }
   }
 
   await Notifications.scheduleNotificationAsync({
@@ -137,7 +203,15 @@ export async function generatePreviousDayReport(checkDate = new Date(), reportUs
     },
     trigger: null
   })
-  return id
+  return { id, created: true }
+}
+
+// Kept for the automatic triggers; they always target the previous local day.
+export async function generatePreviousDayReport(checkDate = new Date(), reportUserId = null) {
+  const settings = useSettingsStore.getState()
+  const reportDate = previousDayInTimezone(settings.timezone, checkDate)
+  const result = await generateReportForDate(reportDate, reportUserId)
+  return result?.id ?? null
 }
 
 // Background fallback - the OS schedules this near-daily; foreground runs

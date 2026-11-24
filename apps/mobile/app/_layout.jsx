@@ -5,6 +5,7 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  TextInput,
   View
 } from 'react-native'
 import { Stack, useRouter, useSegments } from 'expo-router'
@@ -12,7 +13,12 @@ import { StatusBar } from 'expo-status-bar'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import * as LocalAuthentication from 'expo-local-authentication'
 import * as Notifications from 'expo-notifications'
-import { useAuthStore, isBiometricEnabled } from '../store/auth.js'
+import {
+  useAuthStore,
+  getBiometricConfig,
+  biometricUnlockRequired,
+  markBiometricUnlock
+} from '../store/auth.js'
 import { useSettingsStore } from '../store/settings.js'
 import { useSyncStore } from '../store/sync.js'
 import { startAutoSync, stopAutoSync } from '../lib/sync.js'
@@ -30,9 +36,14 @@ Notifications.setNotificationHandler({
 
 // Route-independent lock: rendered above the navigator, so a cold launch with
 // a restored session cannot bypass biometrics via a deep link or route segment.
-function BiometricLock({ styles, onUnlocked, onUsePassword }) {
+// Password fallback verifies credentials in place; it never wipes local data.
+function BiometricLock({ styles, email, onUnlocked, onPasswordLogin }) {
+  const colors = useTheme()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [passwordEmail, setPasswordEmail] = useState(email)
+  const [password, setPassword] = useState('')
   const promptedRef = useRef(false)
 
   const unlock = useCallback(async () => {
@@ -42,7 +53,7 @@ function BiometricLock({ styles, onUnlocked, onUsePassword }) {
       const result = await LocalAuthentication.authenticateAsync({
         promptMessage: 'Unlock PRIME',
         cancelLabel: 'Cancel',
-        disableDeviceFallback: true
+        disableDeviceFallback: false
       })
       if (result.success) onUnlocked()
       else setError('Biometric authentication was cancelled. Use your password instead.')
@@ -59,26 +70,72 @@ function BiometricLock({ styles, onUnlocked, onUsePassword }) {
     unlock()
   }, [unlock])
 
+  async function submitPassword() {
+    setBusy(true)
+    setError('')
+    try {
+      await onPasswordLogin(passwordEmail.trim(), password)
+    } catch (err) {
+      setError(err?.response?.data?.error ?? err?.message ?? 'Sign-in failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <View style={styles.lockOverlay}>
       <View style={styles.lockCard}>
         <Text style={styles.lockIcon}>🔒</Text>
         <Text style={styles.lockTitle}>PRIME is locked</Text>
-        <Text style={styles.lockBody}>Confirm your fingerprint or face to continue.</Text>
-        {error ? <Text style={styles.lockError}>{error}</Text> : null}
-        <Pressable style={styles.lockButton} onPress={unlock} disabled={busy}>
-          <Text style={styles.lockButtonText}>{busy ? 'Checking...' : 'Unlock'}</Text>
-        </Pressable>
-        <Pressable style={styles.lockSecondary} onPress={onUsePassword}>
-          <Text style={styles.lockSecondaryText}>Use password</Text>
-        </Pressable>
+        {showPassword ? (
+          <>
+            <Text style={styles.lockBody}>Sign in with your password to continue.</Text>
+            <TextInput
+              style={styles.lockInput}
+              value={passwordEmail}
+              onChangeText={setPasswordEmail}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="email-address"
+              placeholder="Email"
+              placeholderTextColor={colors.textSecondary}
+            />
+            <TextInput
+              style={styles.lockInput}
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry
+              placeholder="Password"
+              placeholderTextColor={colors.textSecondary}
+              onSubmitEditing={submitPassword}
+            />
+            {error ? <Text style={styles.lockError}>{error}</Text> : null}
+            <Pressable style={styles.lockButton} onPress={submitPassword} disabled={busy}>
+              <Text style={styles.lockButtonText}>{busy ? 'Checking...' : 'Sign in'}</Text>
+            </Pressable>
+            <Pressable style={styles.lockSecondary} onPress={() => setShowPassword(false)}>
+              <Text style={styles.lockSecondaryText}>Back to biometrics</Text>
+            </Pressable>
+          </>
+        ) : (
+          <>
+            <Text style={styles.lockBody}>Confirm your fingerprint or face to continue.</Text>
+            {error ? <Text style={styles.lockError}>{error}</Text> : null}
+            <Pressable style={styles.lockButton} onPress={unlock} disabled={busy}>
+              <Text style={styles.lockButtonText}>{busy ? 'Checking...' : 'Unlock'}</Text>
+            </Pressable>
+            <Pressable style={styles.lockSecondary} onPress={() => setShowPassword(true)}>
+              <Text style={styles.lockSecondaryText}>Use password</Text>
+            </Pressable>
+          </>
+        )}
       </View>
     </View>
   )
 }
 
 export default function RootLayout() {
-  const { hasSession, loading, restore, sessionExpired } = useAuthStore()
+  const { hasSession, loading, restore, reauthenticate, user } = useAuthStore()
   const loadSettings = useSettingsStore((s) => s.load)
   const refreshCounts = useSyncStore((s) => s.refreshCounts)
   const segments = useSegments()
@@ -95,9 +152,11 @@ export default function RootLayout() {
     ;(async () => {
       try {
         const restored = await restore()
-        const enabled = await isBiometricEnabled()
         if (!active) return
-        if (restored && enabled) setLocked(true)
+        if (restored) {
+          const config = await getBiometricConfig(useAuthStore.getState().user?.id)
+          if (biometricUnlockRequired(config)) setLocked(true)
+        }
       } catch (err) {
         useAuthStore.setState({ loading: false })
         if (active) setDbError(err)
@@ -126,12 +185,16 @@ export default function RootLayout() {
   }, [hasSession])
 
   // 6.1.1: daily report for the previous day is generated on every foreground.
+  // Timed biometric modes also re-lock when the app returns after the interval.
   useEffect(() => {
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && hasSession && !dbError && !locked) generatePreviousDayReport()
+    const sub = AppState.addEventListener('change', async (state) => {
+      if (state !== 'active' || !hasSession || dbError) return
+      generatePreviousDayReport()
+      const config = await getBiometricConfig(useAuthStore.getState().user?.id)
+      if (biometricUnlockRequired(config)) setLocked(true)
     })
     return () => sub.remove()
-  }, [hasSession, dbError, locked])
+  }, [hasSession, dbError])
 
   useEffect(() => {
     if (hasSession && !dbError && !locked) startAutoSync()
@@ -157,12 +220,22 @@ export default function RootLayout() {
     return () => sub.remove()
   }, [router])
 
-  const handleUnlocked = useCallback(() => setLocked(false), [])
-
-  const handleUsePassword = useCallback(async () => {
+  const handleUnlocked = useCallback(async () => {
+    await markBiometricUnlock(useAuthStore.getState().user?.id)
     setLocked(false)
-    await sessionExpired()
-  }, [sessionExpired])
+  }, [])
+
+  // Password fallback stays on this screen until credentials verify, so the
+  // session, pending queue and generated reports are never wiped.
+  const handlePasswordLogin = useCallback(
+    async (email, password) => {
+      const expectedUserId = useAuthStore.getState().user?.id
+      await reauthenticate(email, password, expectedUserId)
+      await markBiometricUnlock(expectedUserId)
+      setLocked(false)
+    },
+    [reauthenticate]
+  )
 
   async function retryDatabase() {
     setDbError(null)
@@ -212,8 +285,9 @@ export default function RootLayout() {
         <View style={StyleSheet.absoluteFill}>
           <BiometricLock
             styles={styles}
+            email={user?.email ?? ''}
             onUnlocked={handleUnlocked}
-            onUsePassword={handleUsePassword}
+            onPasswordLogin={handlePasswordLogin}
           />
         </View>
       ) : null}
@@ -273,6 +347,17 @@ const createStyles = (colors) =>
       color: colors.warningRed,
       textAlign: 'center',
       marginTop: spacing.md
+    },
+    lockInput: {
+      width: '100%',
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.md,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      color: colors.textPrimary,
+      backgroundColor: colors.background,
+      marginTop: spacing.sm
     },
     lockButton: {
       backgroundColor: colors.primary,

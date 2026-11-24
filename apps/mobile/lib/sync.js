@@ -32,6 +32,12 @@ const BATCH_SIZE = 50
 const OVERREAD_LIMIT = 100
 const MAX_RETRIES = 5
 const UNKNOWN_STATUS_ATTEMPTS = 3
+// A queued change is retried at least this often while the app is active, so
+// a missed connectivity/foreground event cannot leave the queue stuck.
+const RETRY_INTERVAL_MS = 15_000
+// Transient server responses get the same delay/backoff as transport failures;
+// deterministic errors still dead-letter quickly.
+const RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504])
 
 const APPLIERS = {
   tasks: (r) => useTasksStore.getState().applyServerRecord(r),
@@ -43,7 +49,10 @@ const INDEX_ENDPOINTS = { tasks: '/tasks', expenses: '/expenses', assets: '/asse
 
 let running = false
 let cancelled = false
-let backoffMs = 2000
+// Keep retries quick: an offline queue should drain within seconds of the
+// network returning, not minutes. Jitter prevents devices from locking step.
+let backoffMs = 500
+const MAX_BACKOFF_MS = 8000
 
 class CancelledError extends Error {
   constructor() {
@@ -72,7 +81,7 @@ async function sleep(ms) {
 
 function jitteredBackoff() {
   const ms = Math.round(backoffMs * (0.75 + Math.random() * 0.5))
-  backoffMs = Math.min(backoffMs * 2, 60000)
+  backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
   return ms
 }
 
@@ -85,6 +94,27 @@ async function collectQueue(db, userId, limit = BATCH_SIZE) {
      WHERE user_id = ? AND synced = 0 AND dead_lettered = 0
      ORDER BY idempotency_key ASC
      LIMIT ${limit}`,
+    userId
+  )
+}
+
+async function pendingCount(userId = null) {
+  const db = await getDb()
+  const id = userId ?? (await getCurrentUserId())
+  const row = await db.getFirstAsync(
+    `SELECT COUNT(*) AS count FROM sync_queue
+     WHERE user_id = ? AND synced = 0 AND dead_lettered = 0`,
+    id
+  )
+  return row?.count ?? 0
+}
+
+// Only an explicit user retry resurrects dead-lettered operations. They stay
+// excluded from automatic flushes so a deterministic error cannot loop forever.
+async function retryDeadLettered(db, userId) {
+  await db.runAsync(
+    `UPDATE sync_queue SET dead_lettered = 0, retries = 0, last_error = NULL
+     WHERE user_id = ? AND dead_lettered = 1`,
     userId
   )
 }
@@ -190,13 +220,14 @@ async function reconcileResult(db, opRow, result) {
     return true
   }
 
-  // H7: unknown/error statuses are counted and dead-lettered after N attempts
-  // instead of throwing forever or silently retrying a possibly-applied op.
+  // H7: deterministic errors dead-letter after N attempts; transient ones use
+  // the full retry budget and are backed off by the caller.
+  const retryable = RETRYABLE_STATUSES.has(status)
   await recordFailure(
     db,
     opRow,
-    `Unknown sync status ${status} (${result.error ?? 'no detail'})`,
-    UNKNOWN_STATUS_ATTEMPTS
+    `${retryable ? 'Retryable' : 'Unknown'} sync status ${status} (${result.error ?? 'no detail'})`,
+    retryable ? MAX_RETRIES : UNKNOWN_STATUS_ATTEMPTS
   )
   return false
 }
@@ -240,7 +271,8 @@ async function overRead() {
       const res = await apiClient.get(path, {
         params: { limit: OVERREAD_LIMIT, page: 1 }
       })
-      const rows = res.data.data?.data ?? []
+      // Tasks/expenses return { data: rows }; assets return a bare array.
+      const rows = res.data.data?.data ?? res.data.data ?? []
       for (const row of rows) {
         assertNotCancelled()
         if (!row.id) continue
@@ -262,6 +294,7 @@ async function flushQueue(db, lastSyncedAt, userId) {
   let queue = await collectQueue(db, userId)
   let serverTimestamp = null
   let success = true
+  let needsBackoff = false
   const createdIds = new Set()
 
   while (queue.length > 0) {
@@ -289,8 +322,13 @@ async function flushQueue(db, lastSyncedAt, userId) {
         // ops once MAX_RETRIES is exceeded (FR-SYNC-01).
         for (const op of dataOps) await recordFailure(db, op, err?.message ?? 'sync failed')
         success = false
-        await sleep(jitteredBackoff())
-        queue = await collectQueue(db, userId)
+        needsBackoff = true
+        const remaining = await collectQueue(db, userId)
+        if (remaining.some((op) => op.operation !== 'SETTINGS_PATCH')) {
+          await sleep(jitteredBackoff())
+          needsBackoff = false
+        }
+        queue = remaining
         continue
       }
 
@@ -304,20 +342,33 @@ async function flushQueue(db, lastSyncedAt, userId) {
         const opRow = byKey.get(result.idempotencyKey)
         if (!opRow) continue
         received.add(result.idempotencyKey)
-        await reconcileResult(db, opRow, result)
+        const reconciled = await reconcileResult(db, opRow, result)
+        if (!reconciled) {
+          // Keep the watermark behind failed ops so a later run re-reads them.
+          success = false
+          if (RETRYABLE_STATUSES.has(Number(result.status))) needsBackoff = true
+        }
         const status = Number(result.status)
         if (opRow.operation === 'CREATE' && (status === 200 || status === 201)) {
           createdIds.add(opRow.recordId)
         }
       }
-      // Sent but not acknowledged: keep these in the queue with a retry.
+      // Sent but not acknowledged: keep these in the queue with a retry and do
+      // not advance the watermark past an op we cannot account for.
       for (const op of dataOps) {
         if (!received.has(op.idempotencyKey)) {
           await recordFailure(db, op, 'Missing result from sync server')
+          success = false
+          needsBackoff = true
         }
       }
       await applyServerTombstones(data.tombstones, createdIds, userId)
-      backoffMs = 2000
+      // A successful POST is a clean run; failures above re-arm the backoff.
+      if (success) backoffMs = 500
+      if (needsBackoff && (await pendingCount(userId)) > 0) {
+        await sleep(jitteredBackoff())
+        needsBackoff = false
+      }
     }
 
     // Settings preferences have their own endpoint; queue them offline (L7).
@@ -329,10 +380,14 @@ async function flushQueue(db, lastSyncedAt, userId) {
       } catch (err) {
         await recordFailure(db, op, err?.message ?? 'settings patch failed')
         success = false
-        await sleep(jitteredBackoff())
+        needsBackoff = true
       }
     }
 
+    if (needsBackoff && (await pendingCount(userId)) > 0) {
+      await sleep(jitteredBackoff())
+      needsBackoff = false
+    }
     queue = await collectQueue(db, userId)
   }
 
@@ -350,6 +405,9 @@ export async function runOnce({ manual = false } = {}) {
     const db = await getDb()
     const lastSyncedAt = await getLastSyncTimestamp()
     const userId = await getCurrentUserId()
+    // A manual retry (Sync Status / Settings) deliberately gives failed ops
+    // another chance; automatic flushes keep them quarantined.
+    if (manual) await retryDeadLettered(db, userId)
     const { serverTimestamp, success } = await flushQueue(db, lastSyncedAt, userId)
     const overReadOk = await overRead()
     if (!success || !overReadOk) failed = true
@@ -372,7 +430,7 @@ export async function runOnce({ manual = false } = {}) {
   } catch (err) {
     if (!(err instanceof CancelledError)) {
       failed = true
-      backoffMs = Math.min(backoffMs * 2, 60000)
+      backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS)
     }
     // 401 is handled by the API interceptor (sessionExpired).
   } finally {
@@ -411,6 +469,7 @@ export async function registerBackgroundTask() {
 
 let unsubscribeNetInfo = null
 let unsubscribeAppState = null
+let retryTimer = null
 
 export function startAutoSync() {
   // H6: idempotent - drop any previous listeners and clear stale cancellation.
@@ -427,6 +486,16 @@ export function startAutoSync() {
       runOnce()
     }
   })
+  // Event triggers can be missed or arrive during an active run. Poll only
+  // while something is actually queued, so an idle app does not burn requests.
+  retryTimer = setInterval(async () => {
+    if (cancelled || running) return
+    try {
+      if ((await pendingCount()) > 0) await runOnce()
+    } catch {
+      // Next interval retries; never let a count failure break auto-sync.
+    }
+  }, RETRY_INTERVAL_MS)
   registerBackgroundTask()
   runOnce()
 }
@@ -435,8 +504,10 @@ export function stopAutoSync() {
   cancelled = true
   if (unsubscribeNetInfo) unsubscribeNetInfo()
   if (unsubscribeAppState) unsubscribeAppState.remove()
+  if (retryTimer) clearInterval(retryTimer)
   unsubscribeNetInfo = null
   unsubscribeAppState = null
+  retryTimer = null
 }
 
 export function setCancelled(value) {

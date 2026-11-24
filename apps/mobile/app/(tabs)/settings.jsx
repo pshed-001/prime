@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import * as LocalAuthentication from 'expo-local-authentication'
 import { SyncStatusBar } from '../../components/SyncStatusBar.jsx'
-import { useAuthStore, isBiometricEnabled } from '../../store/auth.js'
+import {
+  useAuthStore,
+  getBiometricConfig,
+  setBiometricConfig,
+  BIOMETRIC_FREQUENCIES
+} from '../../store/auth.js'
 import { useSettingsStore } from '../../store/settings.js'
 import { useSyncStore } from '../../store/sync.js'
 import { runOnce } from '../../lib/sync.js'
@@ -12,12 +17,16 @@ import { radii, spacing, useTheme } from '../../constants/theme.js'
 
 const THEMES = ['system', 'light', 'dark']
 const TIMEZONES = ['Africa/Lagos', 'Africa/Accra', 'Africa/Nairobi', 'Europe/London', 'America/New_York']
+const FREQUENCY_LABELS = {
+  launch: 'Every launch',
+  '15m': 'After 15 min',
+  '1h': 'After 1 hour'
+}
 
 export default function SettingsScreen() {
   const router = useRouter()
   const user = useAuthStore((s) => s.user)
   const logout = useAuthStore((s) => s.logout)
-  const setBiometricEnabled = useAuthStore((s) => s.setBiometricEnabled)
   const settings = useSettingsStore()
   const sync = useSyncStore()
   const deadLettered = sync.deadLettered
@@ -25,11 +34,55 @@ export default function SettingsScreen() {
   const styles = useMemo(() => createStyles(colors), [colors])
 
   const [biometric, setBiometric] = useState(false)
+  const [frequency, setFrequency] = useState('launch')
+  const [budgetText, setBudgetText] = useState(String(settings.dailyBudget ?? ''))
+  const committedBudget = useRef(settings.dailyBudget)
+  const userId = user?.id
 
   useEffect(() => {
     sync.refreshCounts()
-    isBiometricEnabled().then(setBiometric)
   }, [])
+
+  useEffect(() => {
+    if (!userId) {
+      setBiometric(false)
+      return
+    }
+    let active = true
+    getBiometricConfig(userId).then((config) => {
+      if (!active) return
+      setBiometric(config.enabled)
+      setFrequency(config.frequency)
+    })
+    return () => {
+      active = false
+    }
+  }, [userId])
+
+  // Keep the editable field aligned with store changes (including the steppers
+  // and the async settings load in the root layout).
+  useEffect(() => {
+    setBudgetText(settings.dailyBudget == null ? '' : String(settings.dailyBudget))
+    committedBudget.current = settings.dailyBudget
+  }, [settings.dailyBudget])
+
+  function commitBudget() {
+    const text = budgetText.trim()
+    const value = Number(text)
+    const valid = /^\d+(\.\d{1,2})?$/.test(text) && Number.isFinite(value) && value > 0 && value <= 9_999_999_999.99
+    if (!valid) {
+      Alert.alert(
+        'Invalid daily budget',
+        'Enter an amount greater than zero with at most two decimal places.'
+      )
+      setBudgetText(settings.dailyBudget == null ? '' : String(settings.dailyBudget))
+      return
+    }
+    // onSubmitEditing and onEndEditing can both fire; persist only once.
+    if (value === committedBudget.current) return
+    committedBudget.current = value
+    settings.update({ dailyBudget: value })
+  }
 
   async function handleLogout() {
     Alert.alert('Sign out', 'You will need to sign in again on this device.', [
@@ -45,17 +98,49 @@ export default function SettingsScreen() {
     ])
   }
 
+  async function changeFrequency(next) {
+    if (!userId) return
+    const config = await setBiometricConfig(userId, { frequency: next })
+    setFrequency(config.frequency)
+  }
+
   async function handleToggleBiometric(enabled) {
+    if (!userId) return
     if (enabled) {
-      const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: 'Confirm with your fingerprint or face to enable biometric unlock',
-        cancelLabel: 'Cancel',
-        disableDeviceFallback: false
-      })
-      if (!result.success) return
+      const hardware = await LocalAuthentication.hasHardwareAsync()
+      const enrolled = await LocalAuthentication.isEnrolledAsync()
+      if (!hardware || !enrolled) {
+        Alert.alert(
+          'Biometrics unavailable',
+          'Enroll a fingerprint or face on this device before enabling biometric unlock.'
+        )
+        return
+      }
+      try {
+        const result = await LocalAuthentication.authenticateAsync({
+          promptMessage: 'Confirm with your fingerprint or face to enable biometric unlock',
+          cancelLabel: 'Cancel',
+          disableDeviceFallback: false
+        })
+        if (!result.success) return
+      } catch {
+        Alert.alert('Biometrics unavailable', 'The device could not verify you. Try again.')
+        return
+      }
+      await setBiometricConfig(userId, { enabled: true })
+      setBiometric(true)
+      Alert.alert(
+        'Biometric unlock enabled',
+        'How often should PRIME ask for biometrics? You can change this any time below.',
+        BIOMETRIC_FREQUENCIES.map((value) => ({
+          text: FREQUENCY_LABELS[value],
+          onPress: () => changeFrequency(value)
+        }))
+      )
+    } else {
+      await setBiometricConfig(userId, { enabled: false })
+      setBiometric(false)
     }
-    await setBiometricEnabled(enabled)
-    setBiometric(enabled)
   }
 
   async function handleRetry() {
@@ -138,19 +223,30 @@ export default function SettingsScreen() {
         </View>
 
         <View style={[styles.row, { marginTop: spacing.md }]}>
-          <Text style={styles.rowText}>
-            Daily budget: {settings.dailyBudget} {settings.baseCurrency}
-          </Text>
+          <View style={styles.middle}>
+            <Text style={styles.label}>Daily budget ({settings.baseCurrency})</Text>
+            <TextInput
+              style={styles.budgetInput}
+              value={budgetText}
+              keyboardType="decimal-pad"
+              returnKeyType="done"
+              placeholder="0.00"
+              placeholderTextColor={colors.textSecondary}
+              onChangeText={setBudgetText}
+              onSubmitEditing={commitBudget}
+              onEndEditing={commitBudget}
+            />
+          </View>
           <View style={styles.stepper}>
             <Pressable
               style={styles.stepButton}
-              onPress={() => settings.update({ dailyBudget: Math.max(0, settings.dailyBudget - 1000) })}
+              onPress={() => settings.update({ dailyBudget: Math.max(1, (settings.dailyBudget ?? 0) - 1000) })}
             >
               <Text style={styles.stepText}>−</Text>
             </Pressable>
             <Pressable
               style={styles.stepButton}
-              onPress={() => settings.update({ dailyBudget: settings.dailyBudget + 1000 })}
+              onPress={() => settings.update({ dailyBudget: (settings.dailyBudget ?? 0) + 1000 })}
             >
               <Text style={styles.stepText}>+</Text>
             </Pressable>
@@ -162,10 +258,35 @@ export default function SettingsScreen() {
         <View style={styles.row}>
           <View style={styles.middle}>
             <Text style={styles.rowText}>Biometric unlock</Text>
-            <Text style={styles.caption}>Unlock PRIME with your fingerprint or face.</Text>
+            <Text style={styles.caption}>
+              {user ? `Locked to ${user.email ?? 'this account'}.` : 'Sign in to configure biometrics.'}
+            </Text>
           </View>
-          <Switch value={biometric} onValueChange={handleToggleBiometric} trackColor={{ true: colors.primary }} />
+          <Switch
+            value={biometric}
+            onValueChange={handleToggleBiometric}
+            disabled={!userId}
+            trackColor={{ true: colors.primary }}
+          />
         </View>
+        {biometric ? (
+          <>
+            <Text style={styles.label}>Ask for biometrics</Text>
+            <View style={styles.chips}>
+              {BIOMETRIC_FREQUENCIES.map((value) => (
+                <Pressable
+                  key={value}
+                  onPress={() => changeFrequency(value)}
+                  style={[styles.chip, frequency === value && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, frequency === value && styles.chipTextActive]}>
+                    {FREQUENCY_LABELS[value]}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </>
+        ) : null}
       </Section>
 
       <Section styles={styles} title="Sync">
@@ -241,6 +362,17 @@ const createStyles = (colors) =>
     rowDouble: { flexDirection: 'row', gap: 8, marginTop: 8 },
     middle: { flex: 1 },
     rowText: { fontSize: 14, color: colors.textPrimary },
+    budgetInput: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.md,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      fontSize: 14,
+      color: colors.textPrimary,
+      backgroundColor: colors.background,
+      marginTop: 6
+    },
     button: {
       flex: 1,
       borderWidth: 1,
