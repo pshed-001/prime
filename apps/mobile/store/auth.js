@@ -9,7 +9,8 @@ const SECURE_STORE_OPTIONS = {
 }
 
 const LEGACY_BIOMETRIC_KEY = 'prime_biometric_enabled'
-const BIOMETRIC_KEY_PREFIX = 'prime_biometric:'
+// SecureStore keys allow only alphanumerics, '.', '-' and '_' - no colons.
+const BIOMETRIC_KEY_PREFIX = 'prime_biometric_'
 
 // 'launch' locks on every cold start; timed modes re-lock when the app returns
 // to the foreground after the interval. Password fallback also satisfies the
@@ -21,7 +22,8 @@ export const BIOMETRIC_FREQUENCY_MS = {
 }
 export const BIOMETRIC_FREQUENCIES = Object.keys(BIOMETRIC_FREQUENCY_MS)
 
-const biometricKey = (userId) => `${BIOMETRIC_KEY_PREFIX}${userId}`
+const biometricKey = (userId) =>
+  `${BIOMETRIC_KEY_PREFIX}${String(userId).replace(/[^a-zA-Z0-9._-]/g, '_')}`
 
 function emptyConfig(userId) {
   return { userId, enabled: false, frequency: 'launch', lastUnlockAt: null }
