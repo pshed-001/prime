@@ -26,6 +26,8 @@ import { useSyncStore } from '../store/sync.js'
 import { useTasksStore } from '../store/tasks.js'
 import { useExpensesStore } from '../store/expenses.js'
 import { useAssetsStore } from '../store/assets.js'
+import { normalizeSyncPayload } from '../utils/format.js'
+import { describeApiError } from '../utils/errors.js'
 
 const BACKGROUND_TASK = 'prime-background-sync'
 const BATCH_SIZE = 50
@@ -223,10 +225,11 @@ async function reconcileResult(db, opRow, result) {
   // H7: deterministic errors dead-letter after N attempts; transient ones use
   // the full retry budget and are backed off by the caller.
   const retryable = RETRYABLE_STATUSES.has(status)
+  const detail = describeApiError(result, 'no detail')
   await recordFailure(
     db,
     opRow,
-    `${retryable ? 'Retryable' : 'Unknown'} sync status ${status} (${result.error ?? 'no detail'})`,
+    `${retryable ? 'Retryable' : 'Rejected'} sync status ${detail}`,
     retryable ? MAX_RETRIES : UNKNOWN_STATUS_ATTEMPTS
   )
   return false
@@ -309,7 +312,8 @@ async function flushQueue(db, lastSyncedAt, userId) {
         tableName: q.tableName,
         recordId: q.recordId,
         clientVersion: q.clientVersion,
-        payload: JSON.parse(q.payload)
+        // Repair payloads written by older builds before POSTing them.
+        payload: normalizeSyncPayload(JSON.parse(q.payload), q.tableName)
       }))
       let res
       try {
@@ -319,8 +323,10 @@ async function flushQueue(db, lastSyncedAt, userId) {
         })
       } catch (err) {
         // Network/server failure: retry with jittered backoff, dead-lettering
-        // ops once MAX_RETRIES is exceeded (FR-SYNC-01).
-        for (const op of dataOps) await recordFailure(db, op, err?.message ?? 'sync failed')
+        // ops once MAX_RETRIES is exceeded (FR-SYNC-01). Keep the API's real
+        // validation message so Sync Status can explain the failure.
+        const detail = describeApiError(err, 'network error')
+        for (const op of dataOps) await recordFailure(db, op, `POST /sync ${detail}`)
         success = false
         needsBackoff = true
         const remaining = await collectQueue(db, userId)
@@ -378,7 +384,7 @@ async function flushQueue(db, lastSyncedAt, userId) {
         await apiClient.patch('/auth/settings', JSON.parse(op.payload))
         await db.runAsync('DELETE FROM sync_queue WHERE id = ?', op.id)
       } catch (err) {
-        await recordFailure(db, op, err?.message ?? 'settings patch failed')
+        await recordFailure(db, op, `PATCH /auth/settings ${describeApiError(err, 'network error')}`)
         success = false
         needsBackoff = true
       }

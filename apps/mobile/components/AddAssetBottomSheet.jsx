@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Pressable, Text, TextInput, View } from 'react-native'
 import { Sheet, createFieldStyles } from './Sheet.jsx'
+import { DatePickerField } from './DatePickerField.jsx'
 import { EstimatedBadge } from './EstimatedBadge.jsx'
 import { useAssetsStore } from '../store/assets.js'
 import { useSettingsStore } from '../store/settings.js'
 import { getRate } from '../lib/exchange-rates.js'
 import { ASSET_CATEGORY_DICT, currencyList } from '../constants/categories.js'
-import { formatMoney, toLocalDateTime } from '../utils/format.js'
+import { formatMoney, toLocalDateTime, todayInTimezone } from '../utils/format.js'
 import { useTheme } from '../constants/theme.js'
 
 const CATEGORIES = Object.keys(ASSET_CATEGORY_DICT)
@@ -18,11 +19,11 @@ export function AddAssetBottomSheet({ visible, onClose }) {
   const f = useMemo(() => createFieldStyles(theme), [theme])
 
   const [name, setName] = useState('')
-  const [category, setCategory] = useState('CASH')
+  const [category, setCategory] = useState('BANK_ACCOUNT')
   const [value, setValue] = useState('')
   const [currency, setCurrency] = useState(base)
   const [note, setNote] = useState('')
-  const [acquiredAt, setAcquiredAt] = useState('')
+  const [acquiredAt, setAcquiredAt] = useState(() => todayInTimezone())
   const [rate, setRate] = useState({ rate: 1, estimated: false })
   const [error, setError] = useState('')
 
@@ -59,7 +60,7 @@ export function AddAssetBottomSheet({ visible, onClose }) {
     setName('')
     setValue('')
     setNote('')
-    setAcquiredAt('')
+    setAcquiredAt(todayInTimezone())
     setError('')
     onClose()
   }
@@ -118,8 +119,7 @@ export function AddAssetBottomSheet({ visible, onClose }) {
         ))}
       </View>
 
-      <Text style={f.label}>Acquired date (YYYY-MM-DD)</Text>
-      <TextInput style={f.input} value={acquiredAt} onChangeText={setAcquiredAt} />
+      <DatePickerField label="Acquired date" value={acquiredAt} onChange={setAcquiredAt} />
 
       <Text style={f.label}>Note (optional)</Text>
       <TextInput style={f.input} value={note} onChangeText={setNote} />

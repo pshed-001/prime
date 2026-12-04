@@ -15,3 +15,4 @@ apps/mobile/android/
 apps/mobile/ios/
 .idea/
 .vscode/
+.testlog.json

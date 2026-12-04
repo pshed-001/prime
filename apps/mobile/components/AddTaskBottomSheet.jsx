@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Pressable, Text, TextInput, View } from 'react-native'
 import { Sheet, createFieldStyles } from './Sheet.jsx'
+import { DatePickerField } from './DatePickerField.jsx'
 import { useTasksStore } from '../store/tasks.js'
 import { useTheme } from '../constants/theme.js'
 import { toLocalDateTime } from '../utils/format.js'
@@ -60,13 +61,11 @@ export function AddTaskBottomSheet({ visible, onClose }) {
           </Pressable>
         ))}
       </View>
-      <Text style={f.label}>Due date (YYYY-MM-DD)</Text>
-      <TextInput
-        style={f.input}
+      <DatePickerField
+        label="Due date (optional)"
         value={dueDate}
-        onChangeText={setDueDate}
-        placeholder="2026-01-31"
-        placeholderTextColor={'#9ca3af'}
+        onChange={setDueDate}
+        placeholder="Choose a date"
       />
       {error ? <Text style={f.error}>{error}</Text> : null}
       <Pressable style={f.submit} onPress={submit}>

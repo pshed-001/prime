@@ -210,7 +210,7 @@ export async function register({ email, password, timezone, baseCurrency }) {
 // -------------------------------------------------------------- verifyEmail
 
 export async function verifyEmail(token) {
-  const tokenHash = await hashToken(token)
+  const tokenHash =  hashToken(token)
   const record = await withAnonymousTokenLookup((tx) =>
     tx.passwordResetToken.findUnique({ where: { tokenHash } })
   )

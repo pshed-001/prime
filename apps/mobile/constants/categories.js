@@ -1,3 +1,5 @@
+import { ASSET_CATEGORIES, SUPPORTED_CURRENCIES } from '@prime/shared'
+
 // Expenditure categories are the record dict from the design doc (4.2).
 // Budget-affected categories are: income, food_and_drinks, entertainment,
 // transport, shopping, housing, other.
@@ -11,15 +13,24 @@ export const CATEGORY_DICT = {
   OTHER: { label: 'Other', emoji: '📦', budget: true }
 }
 
-export const ASSET_CATEGORY_DICT = {
-  CASH: { label: 'Cash', emoji: '💵' },
-  BANK_ACCOUNT: { label: 'Bank Account', emoji: '🏦' },
-  CRYPTO: { label: 'Crypto', emoji: '🪙' },
+// Keys must stay in sync with the server's AssetCategory enum - an unknown
+// category is rejected by POST /api/sync with 422 VALIDATION_FAILED.
+const ASSET_LABELS = {
+  DEVICE: { label: 'Device', emoji: '📱' },
   VEHICLE: { label: 'Vehicle', emoji: '🚙' },
-  REAL_ESTATE: { label: 'Real Estate', emoji: '🏘️' },
+  PROPERTY: { label: 'Property', emoji: '🏘️' },
+  BANK_ACCOUNT: { label: 'Bank Account', emoji: '🏦' },
   INVESTMENT: { label: 'Investment', emoji: '📈' },
-  RECEIVABLE: { label: 'Receivable', emoji: '🧾' },
   OTHER: { label: 'Other', emoji: '📦' }
 }
 
-export const currencyList = ['NGN', 'USD', 'EUR', 'GBP', 'GHS', 'KES', 'ZAR', 'XOF', 'CAD', 'AED']
+export const ASSET_CATEGORY_DICT = Object.fromEntries(
+  ASSET_CATEGORIES.map((category) => [
+    category,
+    ASSET_LABELS[category] ?? { label: category, emoji: '📦' }
+  ])
+)
+
+// Same list the API validates against (AED included, so no offline record is
+// created with a currency the server will refuse).
+export const currencyList = SUPPORTED_CURRENCIES

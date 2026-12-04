@@ -66,20 +66,61 @@ export function timeOfDay(datetime) {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
-// Build an RFC3339 datetime that keeps the wall-clock of the user-provided
-// date (YYYY-MM-DD) in the device's local timezone. The server's expense/task
-// schemas require z.string().datetime() (valid offset), and we deliberately
-// preserve the local offset so day-splitting stays aligned with the calendar.
-function localDeviceOffset() {
-  const minutes = -new Date().getTimezoneOffset()
-  const sign = minutes >= 0 ? '+' : '-'
-  const abs = Math.abs(minutes)
-  const hh = String(Math.floor(abs / 60)).padStart(2, '0')
-  const mm = String(abs % 60).padStart(2, '0')
-  return `${sign}${hh}:${mm}`
-}
-
+// Shared Zod schemas use z.string().datetime(), which requires a UTC "Z"
+// suffix. Build the instant from the device's local wall-clock and serialize
+// it as UTC so the calendar day is preserved without an invalid offset.
 export function toLocalDateTime(dateOnly, time = '00:00:00') {
   if (!dateOnly) return null
-  return `${dateOnly}T${time}${localDeviceOffset()}`
+  const [year, month, day] = String(dateOnly).split('-').map(Number)
+  const [hour, minute, second] = String(time).split(':').map(Number)
+  const local = new Date(year, month - 1, day, hour, minute, second)
+  return Number.isNaN(local.getTime()) ? null : local.toISOString()
+}
+
+// Older queued operations may contain offset datetimes from the previous
+// helper. Normalize them at send time so existing offline changes still sync.
+const SYNC_DATETIME_FIELDS = new Set([
+  'date',
+  'dueDate',
+  'acquiredAt',
+  'deletedAt',
+  'createdAt',
+  'updatedAt'
+])
+
+export function toUtcDateTime(value) {
+  if (typeof value !== 'string') return value
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    return value
+  }
+  const timestamp = new Date(value).getTime()
+  return Number.isNaN(timestamp) ? value : new Date(timestamp).toISOString()
+}
+
+export function normalizeSyncDatetimes(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
+  const result = {}
+  for (const [key, value] of Object.entries(payload)) {
+    result[key] = SYNC_DATETIME_FIELDS.has(key) ? toUtcDateTime(value) : value
+  }
+  return result
+}
+
+// Older builds offered an asset taxonomy the API never accepted (CASH,
+// CRYPTO, REAL_ESTATE, RECEIVABLE). Repair those queued payloads at send time
+// so existing offline changes are not stuck dead-lettering with a 422.
+const LEGACY_ASSET_CATEGORIES = Object.freeze({
+  CASH: 'BANK_ACCOUNT',
+  CRYPTO: 'INVESTMENT',
+  REAL_ESTATE: 'PROPERTY',
+  RECEIVABLE: 'OTHER'
+})
+
+export function normalizeSyncPayload(payload, tableName) {
+  const normalized = normalizeSyncDatetimes(payload)
+  if (tableName !== 'assets' || !normalized || typeof normalized.category !== 'string') {
+    return normalized
+  }
+  const category = LEGACY_ASSET_CATEGORIES[normalized.category]
+  return category ? { ...normalized, category } : normalized
 }

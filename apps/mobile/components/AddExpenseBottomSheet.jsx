@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Pressable, Text, TextInput, View } from 'react-native'
 import { Sheet, createFieldStyles } from './Sheet.jsx'
+import { DatePickerField } from './DatePickerField.jsx'
 import { EstimatedBadge } from './EstimatedBadge.jsx'
 import { useExpensesStore } from '../store/expenses.js'
 import { useSettingsStore } from '../store/settings.js'
@@ -121,8 +122,7 @@ export function AddExpenseBottomSheet({ visible, onClose }) {
         </>
       ) : null}
 
-      <Text style={f.label}>Date (YYYY-MM-DD)</Text>
-      <TextInput style={f.input} value={date} onChangeText={setDate} />
+      <DatePickerField label="Date" value={date} onChange={setDate} />
 
       <Text style={f.label}>Note (optional)</Text>
       <TextInput style={f.input} value={note} onChangeText={setNote} />

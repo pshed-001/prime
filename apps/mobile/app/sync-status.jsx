@@ -54,7 +54,7 @@ export default function SyncStatusScreen() {
           <View style={styles.card}>
             <Text style={styles.title}>{item.operation} → {item.table_name}</Text>
             <Text style={styles.meta}>{item.record_id}</Text>
-            <Text style={styles.error} numberOfLines={2}>
+            <Text style={styles.error} numberOfLines={4}>
               {item.last_error ?? 'unknown error'}
             </Text>
             <View style={styles.actions}>

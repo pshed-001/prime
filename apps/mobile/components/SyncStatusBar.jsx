@@ -6,7 +6,7 @@ import { radii, useTheme } from '../constants/theme.js'
 // Compact header status showing pending items and last sync. Tapping while
 // idle triggers a manual sync (sync tab / pull-to-refresh).
 export function SyncStatusBar({ onPress }) {
-  const { pendingCount, syncing, deadLettered, lastSyncTimestamp } = useSyncStore()
+  const { pendingCount, syncing, deadLettered, lastSyncTimestamp, lastError } = useSyncStore()
   const colors = useTheme()
   const styles = useMemo(() => createStyles(colors), [colors])
 
@@ -27,8 +27,14 @@ export function SyncStatusBar({ onPress }) {
   return (
     <Pressable onPress={onPress} style={styles.row}>
       <View style={[styles.dot, syncing ? styles.busy : styles.issue]} />
-      <Text style={styles.text}>
-        {syncing ? 'Syncing...' : deadLettered > 0 ? `${deadLettered} failed` : 'Queue'}
+      <Text style={styles.text} numberOfLines={2}>
+        {syncing
+          ? 'Syncing...'
+          : lastError
+            ? lastError
+            : deadLettered > 0
+              ? `${deadLettered} failed`
+              : 'Queue'}
       </Text>
       <Text style={styles.count}>{pendingCount} pending</Text>
     </Pressable>

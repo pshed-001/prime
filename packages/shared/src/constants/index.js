@@ -40,7 +40,8 @@ export const SUPPORTED_CURRENCIES = [
   'ZAR',
   'XOF',
   'CAD',
-  'AUD'
+  'AUD',
+  'AED'
 ]
 
 export const APP_SCHEME = 'prime'
@@ -71,5 +72,6 @@ export const CURRENCY_NAMES = {
   ZAR: 'South African Rand',
   XOF: 'West African CFA Franc',
   CAD: 'Canadian Dollar',
-  AUD: 'Australian Dollar'
+  AUD: 'Australian Dollar',
+  AED: 'UAE Dirham'
 }

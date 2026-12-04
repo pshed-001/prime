@@ -35,7 +35,10 @@ export function globalErrorHandler(err, req, res, next) {
     deviceId: req.deviceId ?? null,
     ip: req.ip ?? null,
     code: outgoing?.code ?? err?.code ?? null,
-    error: redactSensitive(outgoing?.message ?? err?.message)
+    error: redactSensitive(outgoing?.message ?? err?.message),
+    // Field-level Zod issues are what make a 422 actionable; without them every
+    // rejected sync batch looks identical in the log.
+    details: outgoing?.details ?? null
   })
   // Never leak stack traces in production (rule API-03 / C-01).
   if (req.app.get('env') === 'production' && err?.stack) {
