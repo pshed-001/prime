@@ -11,6 +11,20 @@ export function formatMoney(amount, currency = 'NGN', { zeroAs = null } = {}) {
   return `${currency} ${formatted}`
 }
 
+// SQLite's datetime('now') produces "YYYY-MM-DD HH:MM:SS" in UTC, but JS
+// parses the space-separated form as device-local. Normalize to an explicit UTC
+// instant before any timezone conversion.
+export function parseTimestamp(raw) {
+  if (raw == null) return null
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null
+  let value = String(raw).trim()
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)) {
+    value = `${value.replace(' ', 'T')}Z`
+  }
+  const timestamp = new Date(value).getTime()
+  return Number.isNaN(timestamp) ? null : timestamp
+}
+
 export function timeAgo(date) {
   const then = new Date(date).getTime()
   if (Number.isNaN(then)) return 'unknown'

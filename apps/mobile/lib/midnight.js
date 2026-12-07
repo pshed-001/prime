@@ -1,7 +1,11 @@
-// Midnight daily report generation (design doc 6.1.1). Runs once per day for
-// the previous calendar day. The report is generated locally with
+// Report generation (design doc 6.1.1). Reports are generated locally with
 // expo-print and written to the reports table; a notification without raw file
-// paths is fired when ready. Generation is idempotent per (user, date).
+// paths is fired when ready.
+//
+// A report covers either a single day or a date range. The report row's `date`
+// column stores the period key: "YYYY-MM-DD" for one day, or
+// "YYYY-MM-DD_YYYY-MM-DD" for a range. This keeps the existing
+// UNIQUE(user_id, date) idempotency rule without a schema change.
 //
 // Triggered three ways:
 //   1. Background task (best effort, OS may delay).
@@ -19,72 +23,112 @@ import {
   previousDayInTimezone,
   dateInTimezone,
   todayInTimezone,
-  isValidReportDate
+  isValidReportDate,
+  parseTimestamp
 } from '../utils/format.js'
+import { renderReportHtml, timeInTimezone } from './report-html.js'
 import { useSettingsStore } from '../store/settings.js'
 
 const REPORT_TASK = 'prime-daily-report'
+const MAX_RANGE_DAYS = 366
 
-function escapeHtml(value) {
-  return String(value ?? '').replace(
-    /[&<>"']/g,
-    (char) =>
-      ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
-      })[char]
-  )
+export function reportPeriodKey(startDate, endDate = startDate) {
+  return startDate === endDate ? startDate : `${startDate}_${endDate}`
 }
 
-async function computeReport(db, reportDate, timezone, userId) {
+export function reportPeriodLabel(key) {
+  const [start, end = start] = String(key ?? '').split('_')
+  if (!start) return ''
+  return start === end ? start : `${start} – ${end}`
+}
+
+function daysBetween(startDate, endDate) {
+  const start = Date.parse(`${startDate}T00:00:00Z`)
+  const end = Date.parse(`${endDate}T00:00:00Z`)
+  if (Number.isNaN(start) || Number.isNaN(end)) return 0
+  return Math.round((end - start) / 86_400_000)
+}
+
+// `date` is the calendar day the user filed the entry under; manual entries
+// store it at local midnight. `created_at` is the instant the record was
+// actually logged, which is what the statement's time column must show. Rows
+// imported with a real time in `date` keep that more precise value.
+function loggedInstant(row, timezone) {
+  const dateTimestamp = parseTimestamp(row.date)
+  if (dateTimestamp !== null) {
+    const localTime = timeInTimezone(timezone, new Date(dateTimestamp))
+    if (localTime !== '00:00:00') return dateTimestamp
+  }
+  return parseTimestamp(row.created_at) ?? dateTimestamp
+}
+
+async function openingBalance(db, startDate, timezone, userId) {
+  const rows = await db.getAllAsync(
+    `SELECT type, amount_base, date, created_at
+     FROM expenses WHERE user_id = ? AND deleted_at IS NULL`,
+    userId
+  )
+  let opening = 0
+  for (const row of rows) {
+    const timestamp = parseTimestamp(row.date ?? row.created_at)
+    if (timestamp === null) continue
+    if (dateInTimezone(timezone, new Date(timestamp)) >= startDate) continue
+    const amount = Number(row.amount_base) || 0
+    opening += row.type === 'INCOME' ? amount : -amount
+  }
+  return opening
+}
+
+async function periodRows(db, startDate, endDate, timezone, userId) {
   // Server expense dates may be UTC ("...Z") while local records carry an
   // offset. Convert every instant to the configured timezone and bucket by the
   // resulting calendar day instead of trusting substr(date, 1, 10).
   const rows = await db.getAllAsync(
-    'SELECT type, amount_base, date FROM expenses WHERE user_id = ? AND deleted_at IS NULL',
+    `SELECT id, type, amount, currency, amount_base, exchange_rate, rate_is_est,
+            category, note, date, created_at, source
+     FROM expenses
+     WHERE user_id = ? AND deleted_at IS NULL
+     ORDER BY date ASC, created_at ASC`,
     userId
   )
-  let totalIncome = 0
-  let totalExpense = 0
+  const inPeriod = []
   for (const row of rows) {
-    if (!row.date) continue
-    const timestamp = new Date(row.date).getTime()
-    if (Number.isNaN(timestamp)) continue
-    const instant = new Date(timestamp)
-    if (dateInTimezone(timezone, instant) !== reportDate) continue
-    if (row.type === 'INCOME') totalIncome += row.amount_base
-    else totalExpense += row.amount_base
+    // The filed day comes from `date`; the time column comes from the instant
+    // the record was logged (see loggedInstant).
+    const dayTimestamp = parseTimestamp(row.date ?? row.created_at)
+    if (dayTimestamp === null) continue
+    const day = dateInTimezone(timezone, new Date(dayTimestamp))
+    if (day < startDate || day > endDate) continue
+    const timestamp = loggedInstant(row, timezone)
+    inPeriod.push({ ...row, timestamp, day })
   }
-  return {
-    totalIncome,
-    totalExpense,
-    netBalance: totalIncome - totalExpense
-  }
+  return inPeriod
 }
 
-async function renderPdf(report, date) {
-  const html = `
-    <html>
-      <head><style>
-        body { font-family: 'Segoe UI', Arial, sans-serif; padding: 24px; }
-        h1 { font-size: 20px; color: #059669; }
-        .row { display: flex; justify-content: space-between; margin: 6px 0; }
-        .label { color: #6b7280; }
-        .total { border-top: 1px solid #e2e8f0; margin-top: 8px; padding-top: 8px; font-weight: 700; }
-      </style></head>
-      <body>
-        <h1>PRIME Daily Report - ${escapeHtml(date)}</h1>
-        <div class="row"><span class="label">Income</span><span>${escapeHtml(report.totalIncome)}</span></div>
-        <div class="row"><span class="label">Expense</span><span>${escapeHtml(report.totalExpense)}</span></div>
-        <div class="row total"><span class="label">Net balance</span><span>${escapeHtml(report.netBalance)}</span></div>
-        <p style="color:#6b7280;font-size:12px">All figures in ${escapeHtml(report.baseCurrency)}.</p>
-      </body>
-    </html>`
-  const { uri } = await Print.printToFileAsync({ html })
-  return uri
+function summarise(rows, opening) {
+  let totalIncome = 0
+  let totalExpense = 0
+  let balance = opening
+  const lines = rows.map((row, index) => {
+    const amountBase = Number(row.amount_base) || 0
+    if (row.type === 'INCOME') totalIncome += amountBase
+    else totalExpense += amountBase
+    balance += row.type === 'INCOME' ? amountBase : -amountBase
+    return {
+      ...row,
+      index: index + 1,
+      amountBase,
+      runningBalance: balance
+    }
+  })
+  return {
+    lines,
+    totalIncome,
+    totalExpense,
+    netBalance: totalIncome - totalExpense,
+    opening,
+    closing: balance
+  }
 }
 
 async function fileExists(uri) {
@@ -99,12 +143,12 @@ async function fileExists(uri) {
 // expo-print writes to a temporary cache file that the OS may evict. Copying
 // into document storage keeps reports from older days exportable later. A
 // unique destination also prevents two concurrent triggers from deleting each
-// other's PDF when they race for the same (user, date).
-async function persistPdf(uri, reportDate, userId, id) {
+// other's PDF when they race for the same (user, period).
+async function persistPdf(uri, periodKey, userId, id) {
   try {
     const dir = new Directory(Paths.document, 'Reports')
     if (!dir.exists) dir.create({ intermediates: true, idempotent: true })
-    const destination = new File(dir, `${userId}-${reportDate}-${id}.pdf`)
+    const destination = new File(dir, `${userId}-${periodKey}-${id}.pdf`)
     await new File(uri).copy(destination, { overwrite: true })
     return destination.uri
   } catch {
@@ -112,43 +156,70 @@ async function persistPdf(uri, reportDate, userId, id) {
   }
 }
 
-export async function generateReportForDate(reportDate, reportUserId = null) {
-  if (!isValidReportDate(reportDate)) {
+export async function generateReportForPeriod({
+  startDate,
+  endDate = startDate,
+  reportUserId = null,
+  force = false
+} = {}) {
+  if (!isValidReportDate(startDate) || !isValidReportDate(endDate)) {
     throw new Error('Choose a valid report date in YYYY-MM-DD format.')
   }
+  if (endDate < startDate) {
+    throw new Error('The end date must be on or after the start date.')
+  }
+  if (daysBetween(startDate, endDate) > MAX_RANGE_DAYS) {
+    throw new Error(`Choose a range of ${MAX_RANGE_DAYS} days or less.`)
+  }
+
   const settings = useSettingsStore.getState()
-  if (reportDate > todayInTimezone(settings.timezone)) {
+  const today = todayInTimezone(settings.timezone)
+  if (endDate > today) {
     throw new Error('Reports can only be generated for today or an earlier date.')
   }
-  const userId = reportUserId ?? (await getCurrentUserId())
 
+  const userId = reportUserId ?? (await getCurrentUserId())
   const db = await getDb()
   const id = uuidv7()
+  const periodKey = reportPeriodKey(startDate, endDate)
   const existing = await db.getFirstAsync(
     'SELECT id, pdf_path FROM reports WHERE user_id = ? AND date = ?',
     userId,
-    reportDate
+    periodKey
   )
 
-  // Older reports may point at an evicted cache file. Regenerate the PDF in
-  // stable storage so previously generated days stay exportable.
-  if (existing && (await fileExists(existing.pdf_path))) {
+  // Automatic triggers stay idempotent; a manual generate can refresh stale
+  // numbers by passing force=true.
+  if (!force && existing && (await fileExists(existing.pdf_path))) {
     return { id: existing.id, created: false }
   }
 
-  const summary = await computeReport(db, reportDate, settings.timezone, userId)
-  const rendered = await renderPdf({ ...summary, baseCurrency: settings.baseCurrency }, reportDate)
-  const pdfPath = await persistPdf(rendered, reportDate, userId, id)
+  const opening = await openingBalance(db, startDate, settings.timezone, userId)
+  const rows = await periodRows(db, startDate, endDate, settings.timezone, userId)
+  const summary = summarise(rows, opening)
+  const periodLabel = reportPeriodLabel(periodKey)
+  const generatedAt = `${today} ${timeInTimezone(settings.timezone, new Date())}`
+
+  const html = renderReportHtml({
+    ...summary,
+    baseCurrency: settings.baseCurrency,
+    periodLabel,
+    timezone: settings.timezone,
+    generatedAt
+  })
+  const rendered = await Print.printToFileAsync({ html, width: 842, height: 595 })
+  const pdfPath = await persistPdf(rendered.uri, periodKey, userId, id)
 
   if (existing) {
     await db.runAsync(
       `UPDATE reports
-       SET pdf_path = ?, total_income = ?, total_expense = ?, net_balance = ?
+       SET pdf_path = ?, total_income = ?, total_expense = ?, net_balance = ?, base_currency = ?
        WHERE id = ?`,
       pdfPath,
       summary.totalIncome,
       summary.totalExpense,
       summary.netBalance,
+      settings.baseCurrency,
       existing.id
     )
     if (existing.pdf_path && existing.pdf_path !== pdfPath) {
@@ -163,7 +234,7 @@ export async function generateReportForDate(reportDate, reportUserId = null) {
   }
 
   // Atomic idempotency: two triggers (foreground + manual/background) cannot
-  // both insert a report for the same (user, date).
+  // both insert a report for the same (user, period).
   const result = await db.runAsync(
     `INSERT INTO reports
        (id, user_id, date, base_currency, total_income, total_expense, net_balance, pdf_path)
@@ -171,7 +242,7 @@ export async function generateReportForDate(reportDate, reportUserId = null) {
      ON CONFLICT(user_id, date) DO NOTHING`,
     id,
     userId,
-    reportDate,
+    periodKey,
     settings.baseCurrency,
     summary.totalIncome,
     summary.totalExpense,
@@ -189,7 +260,7 @@ export async function generateReportForDate(reportDate, reportUserId = null) {
     const winner = await db.getFirstAsync(
       'SELECT id FROM reports WHERE user_id = ? AND date = ?',
       userId,
-      reportDate
+      periodKey
     )
     return { id: winner?.id ?? null, created: false }
   }
@@ -197,13 +268,26 @@ export async function generateReportForDate(reportDate, reportUserId = null) {
   await Notifications.scheduleNotificationAsync({
     content: {
       title: 'PRIME Report ready',
-      body: `${reportDate} report generated. Open Reports to view the PDF.`,
+      body: `${periodLabel} report generated. Open Reports to view the PDF.`,
       // No raw file path is sent in notification payloads.
-      data: { reportId: id, reportDate }
+      data: { reportId: id, reportDate: startDate, reportEndDate: endDate }
     },
     trigger: null
   })
   return { id, created: true }
+}
+
+export async function generateReportForDate(reportDate, reportUserId = null, options = {}) {
+  return generateReportForPeriod({
+    startDate: reportDate,
+    endDate: reportDate,
+    reportUserId,
+    ...options
+  })
+}
+
+export async function generateReportForRange(startDate, endDate, reportUserId = null, options = {}) {
+  return generateReportForPeriod({ startDate, endDate, reportUserId, ...options })
 }
 
 // Kept for the automatic triggers; they always target the previous local day.

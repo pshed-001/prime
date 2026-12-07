@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Alert, FlatList, Pressable, StyleSheet, Text, View, Share } from 'react-native'
+import { Alert, FlatList, Pressable, StyleSheet, Text, View } from 'react-native'
 import DateTimePicker from '@react-native-community/datetimepicker'
 import { File } from 'expo-file-system'
 import { SyncStatusBar } from '../../components/SyncStatusBar.jsx'
 import { CurrencyText } from '../../components/CurrencyText.jsx'
 import { getDb } from '../../lib/database.js'
 import { getCurrentUserId } from '../../lib/session.js'
-import { generateReportForDate } from '../../lib/midnight.js'
+import {
+  generateReportForPeriod,
+  reportPeriodKey,
+  reportPeriodLabel
+} from '../../lib/midnight.js'
 import { useSettingsStore } from '../../store/settings.js'
 import { useSyncStore } from '../../store/sync.js'
 import { previousDayInTimezone, todayInTimezone } from '../../utils/format.js'
@@ -21,6 +25,13 @@ function toDateString(date) {
   return `${year}-${month}-${day}`
 }
 
+// Calendar-day arithmetic that is independent of the device timezone.
+function shiftDate(dateString, deltaDays) {
+  const date = new Date(`${dateString}T12:00:00Z`)
+  date.setUTCDate(date.getUTCDate() + deltaDays)
+  return date.toISOString().slice(0, 10)
+}
+
 export default function ReportsScreen() {
   const refreshCounts = useSyncStore((s) => s.refreshCounts)
   const timezone = useSettingsStore((s) => s.timezone)
@@ -28,10 +39,19 @@ export default function ReportsScreen() {
   const styles = useMemo(() => createStyles(colors), [colors])
   const [reports, setReports] = useState([])
   const [generating, setGenerating] = useState(false)
-  const [selectedDate, setSelectedDate] = useState(() =>
+  const [mode, setMode] = useState('day')
+  const [dayDate, setDayDate] = useState(() =>
     previousDayInTimezone(useSettingsStore.getState().timezone)
   )
-  const [showPicker, setShowPicker] = useState(false)
+  const [endDate, setEndDate] = useState(() =>
+    previousDayInTimezone(useSettingsStore.getState().timezone)
+  )
+  const [startDate, setStartDate] = useState(() => {
+    const end = previousDayInTimezone(useSettingsStore.getState().timezone)
+    return shiftDate(end, -6)
+  })
+  // which date field the native picker is currently editing
+  const [pickerFor, setPickerFor] = useState(null)
 
   async function load() {
     const db = await getDb()
@@ -51,21 +71,45 @@ export default function ReportsScreen() {
   async function generate() {
     setGenerating(true)
     try {
-      const result = await generateReportForDate(selectedDate)
+      const single = mode === 'day'
+      const from = single ? dayDate : startDate
+      const to = single ? dayDate : endDate
+      if (to < from) {
+        Alert.alert('Invalid range', 'The end date must be on or after the start date.')
+        return
+      }
+      const result = await generateReportForPeriod({
+        startDate: from,
+        endDate: to,
+        force: true
+      })
       await load()
+      const label = reportPeriodLabel(reportPeriodKey(from, to))
       Alert.alert(
         'Report ready',
         result.repaired
-          ? `${selectedDate} already had a report. Its PDF was regenerated and is ready to share.`
+          ? `${label}: report refreshed with the latest records.`
           : result.created
-            ? `Report for ${selectedDate} generated.`
-            : `Report for ${selectedDate} was already generated.`
+            ? `${label}: report generated.`
+            : `${label}: report already generated.`
       )
     } catch (err) {
       Alert.alert('Report not generated', err?.message ?? 'Choose an earlier date and try again.')
     } finally {
       setGenerating(false)
     }
+  }
+
+  function onDateChange(picked) {
+    if (!picked) {
+      setPickerFor(null)
+      return
+    }
+    const next = toDateString(picked)
+    if (pickerFor === 'day') setDayDate(next)
+    else if (pickerFor === 'start') setStartDate(next)
+    else if (pickerFor === 'end') setEndDate(next)
+    setPickerFor(null)
   }
 
   async function share(item) {
@@ -83,40 +127,99 @@ export default function ReportsScreen() {
       return
     }
     try {
-      await Share.share({ title: `PRIME report ${item.date}`, url: item.pdf_path })
-    } catch (err) {
-      if (err?.type !== 'dismissed') {
-        Alert.alert('Could not share', 'The PDF could not be opened by another app.')
+      // Lazy import: the module throws when the native side is missing (e.g. an
+      // older dev-client APK). Keeping it out of the module scope means the
+      // Reports screen still loads and can generate reports.
+      const Sharing = await import('expo-sharing')
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert('Sharing unavailable', 'This device cannot open a share sheet for files.')
+        return
       }
+      // RN's Share API ignores `url` on Android (it sends an empty message);
+      // expo-sharing hands the PDF file to the system share sheet instead.
+      await Sharing.shareAsync(item.pdf_path, {
+        mimeType: 'application/pdf',
+        dialogTitle: `PRIME report ${reportPeriodLabel(item.date)}`,
+        UTI: 'com.adobe.pdf'
+      })
+    } catch (err) {
+      if (String(err?.message ?? '').includes('ExpoSharing')) {
+        Alert.alert(
+          'Rebuild required',
+          'PDF sharing needs a newer app build. Rebuild the dev client (npx expo run:android), then try again.'
+        )
+        return
+      }
+      Alert.alert('Could not share', 'The PDF could not be opened by another app.')
     }
   }
 
-  function onDateChange(_event, picked) {
-    if (!picked) return
-    const next = toDateString(picked)
-    setSelectedDate(next)
-    setShowPicker(false)
-  }
+  const pickerValue = pickerFor === 'start' ? startDate : pickerFor === 'end' ? endDate : dayDate
+  const generateLabel =
+    mode === 'day'
+      ? `Generate report for ${dayDate}`
+      : `Generate report for ${startDate} – ${endDate}`
 
   return (
     <View style={styles.flex}>
       <View style={styles.header}>
         <SyncStatusBar onPress={load} />
-        <Pressable style={styles.dateButton} onPress={() => setShowPicker(true)}>
-          <Text style={styles.dateButtonText}>Report date: {selectedDate}</Text>
-        </Pressable>
-        {showPicker ? (
+
+        <View style={styles.modeRow}>
+          <Pressable
+            style={[styles.modeChip, mode === 'day' && styles.modeChipActive]}
+            onPress={() => setMode('day')}
+          >
+            <Text style={[styles.modeText, mode === 'day' && styles.modeTextActive]}>
+              Single day
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.modeChip, mode === 'range' && styles.modeChipActive]}
+            onPress={() => setMode('range')}
+          >
+            <Text style={[styles.modeText, mode === 'range' && styles.modeTextActive]}>
+              Date range
+            </Text>
+          </Pressable>
+        </View>
+
+        {mode === 'day' ? (
+          <Pressable style={styles.dateButton} onPress={() => setPickerFor('day')}>
+            <Text style={styles.dateButtonText}>Report date: {dayDate}</Text>
+          </Pressable>
+        ) : (
+          <View style={styles.rangeRow}>
+            <Pressable
+              style={[styles.dateButton, styles.rangeButton]}
+              onPress={() => setPickerFor('start')}
+            >
+              <Text style={styles.dateLabel}>From</Text>
+              <Text style={styles.dateButtonText}>{startDate}</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.dateButton, styles.rangeButton]}
+              onPress={() => setPickerFor('end')}
+            >
+              <Text style={styles.dateLabel}>To</Text>
+              <Text style={styles.dateButtonText}>{endDate}</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {pickerFor ? (
           <DateTimePicker
             mode="date"
             display="default"
-            value={new Date(`${selectedDate}T12:00:00`)}
+            value={new Date(`${pickerValue}T12:00:00`)}
             maximumDate={new Date(`${todayInTimezone(timezone)}T23:59:59`)}
-            onChange={onDateChange}
+            onChange={(_event, picked) => onDateChange(picked)}
           />
         ) : null}
+
         <Pressable style={styles.generate} onPress={generate} disabled={generating}>
           <Text style={styles.generateText}>
-            {generating ? 'Generating...' : `Generate report for ${selectedDate}`}
+            {generating ? 'Generating...' : generateLabel}
           </Text>
         </Pressable>
       </View>
@@ -128,7 +231,7 @@ export default function ReportsScreen() {
         ListEmptyComponent={<Text style={styles.empty}>No reports yet.</Text>}
         renderItem={({ item }) => (
           <View style={styles.card}>
-            <Text style={styles.date}>Report for {item.date}</Text>
+            <Text style={styles.date}>Report · {reportPeriodLabel(item.date)}</Text>
             <View style={styles.line}>
               <Text style={styles.label}>Income</Text>
               <CurrencyText amount={item.total_income} currency={item.base_currency} />
@@ -155,16 +258,31 @@ const createStyles = (colors) =>
   StyleSheet.create({
     flex: { flex: 1, backgroundColor: colors.background },
     header: { padding: spacing.lg },
+    modeRow: { flexDirection: 'row', gap: 8, marginBottom: spacing.sm },
+    modeChip: {
+      flex: 1,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.md,
+      alignItems: 'center',
+      paddingVertical: 8,
+      backgroundColor: colors.surface
+    },
+    modeChipActive: { backgroundColor: colors.primary, borderColor: colors.primary },
+    modeText: { color: colors.textSecondary, fontWeight: '600', fontSize: 13 },
+    modeTextActive: { color: '#ffffff' },
     dateButton: {
       borderWidth: 1,
       borderColor: colors.border,
       borderRadius: radii.md,
       alignItems: 'center',
       paddingVertical: 10,
-      marginTop: spacing.sm,
       backgroundColor: colors.surface
     },
     dateButtonText: { color: colors.textPrimary, fontWeight: '600', fontSize: 14 },
+    dateLabel: { color: colors.textSecondary, fontSize: 11, marginBottom: 2 },
+    rangeRow: { flexDirection: 'row', gap: 8 },
+    rangeButton: { flex: 1 },
     generate: {
       backgroundColor: colors.secondary,
       borderRadius: radii.md,
