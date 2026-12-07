@@ -25,34 +25,50 @@ export function AddExpenseBottomSheet({ visible, onClose }) {
   const [category, setCategory] = useState('FOOD_AND_DRINKS')
   const [note, setNote] = useState('')
   const [date, setDate] = useState(todayInTimezone(timezone))
-  const [rate, setRate] = useState({ rate: 1, estimated: false })
+  const [rate, setRate] = useState(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     let active = true
     if (!visible) return
+    if (currency === base) {
+      setRate({ rate: 1, estimated: false, from: currency, to: base })
+      return () => {
+        active = false
+      }
+    }
+    // Do not let the form submit with the last currency's rate (or the stale
+    // 1.0 placeholder) while the real rate is still loading.
+    setRate(null)
     getRate({ from: currency, to: base }).then((r) => {
-      if (active) setRate(r)
+      if (active) setRate({ ...r, from: currency, to: base })
     })
     return () => {
       active = false
     }
   }, [currency, base, visible])
 
+  // Guard against a tap landing before the effect has cleared the previous
+  // currency's rate: only trust a rate fetched for the current pair.
+  const readyRate = rate && rate.from === currency && rate.to === base ? rate : null
   const numeric = Number(amount.replace(/,/g, ''))
-  const converted = Number.isFinite(numeric) ? numeric * rate.rate : 0
+  const converted = Number.isFinite(numeric) && readyRate ? numeric * readyRate.rate : null
 
   async function submit() {
     if (!numeric || numeric <= 0) {
       setError('Enter a valid amount.')
       return
     }
+    if (currency !== base && !readyRate) {
+      setError('Fetching the exchange rate. Try again in a moment.')
+      return
+    }
     await add({
       amount: numeric,
       currency,
-      amountBase: converted,
-      exchangeRate: rate.estimated ? rate.rate : null,
-      rateIsEst: rate.estimated,
+      amountBase: converted ?? numeric,
+      exchangeRate: readyRate?.estimated ? readyRate.rate : null,
+      rateIsEst: readyRate?.estimated === true,
       type,
       category: type === 'INCOME' ? 'INCOME' : category,
       note,
@@ -60,7 +76,7 @@ export function AddExpenseBottomSheet({ visible, onClose }) {
     })
     setAmount('')
     setNote('')
-    setRate({ rate: 1, estimated: false })
+    setRate(null)
     setError('')
     onClose()
   }
@@ -86,7 +102,13 @@ export function AddExpenseBottomSheet({ visible, onClose }) {
       />
       {currency !== base ? (
         <Text style={{ fontSize: 12, marginTop: 4, color: theme.textSecondary }}>
-          ≈ {formatMoney(converted, base)} <EstimatedBadge visible={rate.estimated} />
+          {readyRate ? (
+            <>
+              ≈ {formatMoney(converted, base)} <EstimatedBadge visible={readyRate.estimated} />
+            </>
+          ) : (
+            'Fetching exchange rate…'
+          )}
         </Text>
       ) : null}
 

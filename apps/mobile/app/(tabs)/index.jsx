@@ -13,11 +13,13 @@ import { useTasksStore } from '../../store/tasks.js'
 import { useSettingsStore } from '../../store/settings.js'
 import { useSyncStore } from '../../store/sync.js'
 import { runOnce } from '../../lib/sync.js'
+import { todayInTimezone, dateInTimezone } from '../../utils/format.js'
 import { radii, spacing, useTheme } from '../../constants/theme.js'
 
 export default function DashboardScreen() {
   const base = useSettingsStore((s) => s.baseCurrency)
   const dailyBudget = useSettingsStore((s) => s.dailyBudget)
+  const timezone = useSettingsStore((s) => s.timezone)
   const expenses = useExpensesStore((s) => s.expenses)
   const assets = useAssetsStore((s) => s.assets)
   const tasks = useTasksStore((s) => s.tasks)
@@ -51,18 +53,19 @@ export default function DashboardScreen() {
     [assets]
   )
 
-  const todayLabel = useMemo(() => {
-    const parts = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' })
-      .format(new Date())
-    return parts.replace(/\//g, '-')
-  }, [])
+  const todayLabel = useMemo(() => todayInTimezone(timezone), [timezone])
 
   const todaySpent = useMemo(
     () =>
       expenses
-        .filter((e) => e.type === 'EXPENSE' && (e.date ?? '').startsWith(todayLabel))
+        .filter((e) => {
+          if (e.type !== 'EXPENSE' || !e.date) return false
+          const instant = new Date(e.date)
+          if (Number.isNaN(instant.getTime())) return false
+          return dateInTimezone(timezone, instant) === todayLabel
+        })
         .reduce((s, e) => s + e.amount_base, 0),
-    [expenses, todayLabel]
+    [expenses, todayLabel, timezone]
   )
 
   const last30 = useMemo(() => {

@@ -181,8 +181,16 @@ export default function RootLayout() {
       setLocked(false)
       return
     }
-    loadSettings().catch(setDbError)
-  }, [hasSession])
+    // Local preferences first, then reconcile them with the account's saved
+    // preferences (the local DB starts from defaults on a fresh login).
+    ;(async () => {
+      await loadSettings()
+      const serverSettings = useAuthStore.getState().user?.settings
+      if (serverSettings) {
+        await useSettingsStore.getState().applyServerSettings(serverSettings)
+      }
+    })().catch(setDbError)
+  }, [hasSession, loadSettings])
 
   // 6.1.1: daily report for the previous day is generated on every foreground.
   // Timed biometric modes also re-lock when the app returns after the interval.

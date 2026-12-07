@@ -24,26 +24,38 @@ export function AddAssetBottomSheet({ visible, onClose }) {
   const [currency, setCurrency] = useState(base)
   const [note, setNote] = useState('')
   const [acquiredAt, setAcquiredAt] = useState(() => todayInTimezone())
-  const [rate, setRate] = useState({ rate: 1, estimated: false })
+  const [rate, setRate] = useState(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     let active = true
     if (!visible) return
+    if (currency === base) {
+      setRate({ rate: 1, estimated: false, from: currency, to: base })
+      return () => {
+        active = false
+      }
+    }
+    setRate(null)
     getRate({ from: currency, to: base }).then((r) => {
-      if (active) setRate(r)
+      if (active) setRate({ ...r, from: currency, to: base })
     })
     return () => {
       active = false
     }
   }, [currency, base, visible])
 
+  const readyRate = rate && rate.from === currency && rate.to === base ? rate : null
   const numeric = Number(value.replace(/,/g, ''))
-  const converted = Number.isFinite(numeric) ? numeric * rate.rate : 0
+  const converted = Number.isFinite(numeric) && readyRate ? numeric * readyRate.rate : null
 
   async function submit() {
     if (!name.trim() || !numeric || numeric <= 0) {
       setError('Name and a valid value are required.')
+      return
+    }
+    if (currency !== base && !readyRate) {
+      setError('Fetching the exchange rate. Try again in a moment.')
       return
     }
     await add({
@@ -51,9 +63,9 @@ export function AddAssetBottomSheet({ visible, onClose }) {
       category,
       value: numeric,
       currency,
-      valueBase: converted,
-      exchangeRate: rate.estimated ? rate.rate : null,
-      rateIsEst: rate.estimated,
+      valueBase: converted ?? numeric,
+      exchangeRate: readyRate?.estimated ? readyRate.rate : null,
+      rateIsEst: readyRate?.estimated === true,
       note,
       acquiredAt: toLocalDateTime(acquiredAt)
     })
@@ -61,6 +73,7 @@ export function AddAssetBottomSheet({ visible, onClose }) {
     setValue('')
     setNote('')
     setAcquiredAt(todayInTimezone())
+    setRate(null)
     setError('')
     onClose()
   }
@@ -102,7 +115,13 @@ export function AddAssetBottomSheet({ visible, onClose }) {
       />
       {currency !== base ? (
         <Text style={{ fontSize: 12, marginTop: 4, color: theme.textSecondary }}>
-          ≈ {formatMoney(converted, base)} <EstimatedBadge visible={rate.estimated} />
+          {readyRate ? (
+            <>
+              ≈ {formatMoney(converted, base)} <EstimatedBadge visible={readyRate.estimated} />
+            </>
+          ) : (
+            'Fetching exchange rate…'
+          )}
         </Text>
       ) : null}
 
