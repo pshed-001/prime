@@ -51,6 +51,9 @@ test('report HTML embeds the app logo and period metadata', () => {
   assert.ok(html.includes('2026-12-01 – 2026-12-06'))
   assert.ok(html.includes('USD'))
   assert.ok(html.includes('Africa/Lagos'))
+  assert.ok(html.includes('size: A4 portrait'), 'portrait A4, not landscape')
+  assert.ok(!html.includes('landscape'))
+  assert.ok(html.includes('<colgroup>'))
 })
 
 test('report HTML renders a detailed table with logged time and running balance', () => {
@@ -75,8 +78,25 @@ test('report HTML shows opening/income/expense/closing totals', () => {
   assert.ok(html.includes('Net change'))
 })
 
-test('empty period renders a friendly empty state instead of a broken table', () => {
+test('large exchange rates stay compact enough for portrait A4', () => {
   const html = renderReportHtml({
+    ...baseReport,
+    baseCurrency: 'NGN',
+    lines: [
+      {
+        ...baseReport.lines[1],
+        currency: 'USD',
+        exchange_rate: 1500,
+        rate_is_est: false,
+        amountBase: 272625
+      }
+    ]
+  })
+  assert.ok(html.includes('1500.00'))
+  assert.ok(!html.includes('1500.000000'))
+})
+
+test('empty period renders a friendly empty state instead of a broken table', () => {  const html = renderReportHtml({
     ...baseReport,
     lines: [],
     opening: 0,

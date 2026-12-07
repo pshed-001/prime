@@ -11,9 +11,10 @@ import {
   reportPeriodKey,
   reportPeriodLabel
 } from '../../lib/midnight.js'
+import { groupReportsByMonth } from '../../lib/report-groups.js'
 import { useSettingsStore } from '../../store/settings.js'
 import { useSyncStore } from '../../store/sync.js'
-import { previousDayInTimezone, todayInTimezone } from '../../utils/format.js'
+import { formatMoney, previousDayInTimezone, todayInTimezone } from '../../utils/format.js'
 import { radii, spacing, useTheme } from '../../constants/theme.js'
 
 // The picker works in local calendar days; the generator validates against the
@@ -52,6 +53,9 @@ export default function ReportsScreen() {
   })
   // which date field the native picker is currently editing
   const [pickerFor, setPickerFor] = useState(null)
+  // month keys whose report rows are hidden; null until the first load picks a
+  // sensible default (everything except the newest month collapsed).
+  const [collapsedMonths, setCollapsedMonths] = useState(null)
 
   async function load() {
     const db = await getDb()
@@ -61,6 +65,11 @@ export default function ReportsScreen() {
       userId
     )
     setReports(rows)
+    setCollapsedMonths((prev) => {
+      if (prev) return prev
+      const keys = groupReportsByMonth(rows).map((group) => group.key)
+      return new Set(keys.slice(1))
+    })
   }
 
   useEffect(() => {
@@ -84,6 +93,15 @@ export default function ReportsScreen() {
         force: true
       })
       await load()
+      // Make sure the month the user just generated into is visible even if it
+      // was collapsed.
+      const monthKey = from.slice(0, 7)
+      setCollapsedMonths((prev) => {
+        if (!prev || !prev.has(monthKey)) return prev
+        const next = new Set(prev)
+        next.delete(monthKey)
+        return next
+      })
       const label = reportPeriodLabel(reportPeriodKey(from, to))
       Alert.alert(
         'Report ready',
@@ -153,6 +171,37 @@ export default function ReportsScreen() {
       Alert.alert('Could not share', 'The PDF could not be opened by another app.')
     }
   }
+
+  function toggleMonth(monthKey) {
+    setCollapsedMonths((prev) => {
+      const next = new Set(prev ?? [])
+      if (next.has(monthKey)) next.delete(monthKey)
+      else next.add(monthKey)
+      return next
+    })
+  }
+
+  const groups = useMemo(() => groupReportsByMonth(reports), [reports])
+  const listData = useMemo(() => {
+    const items = []
+    for (const group of groups) {
+      const collapsed = collapsedMonths?.has(group.key) ?? false
+      items.push({
+        type: 'header',
+        key: `month-${group.key}`,
+        monthKey: group.key,
+        title: group.title,
+        count: group.data.length,
+        collapsed
+      })
+      if (!collapsed) {
+        for (const report of group.data) {
+          items.push({ type: 'report', key: report.id, report })
+        }
+      }
+    }
+    return items
+  }, [groups, collapsedMonths])
 
   const pickerValue = pickerFor === 'start' ? startDate : pickerFor === 'end' ? endDate : dayDate
   const generateLabel =
@@ -225,30 +274,49 @@ export default function ReportsScreen() {
       </View>
 
       <FlatList
-        data={reports}
-        keyExtractor={(item) => item.id}
+        data={listData}
+        keyExtractor={(item) => item.key}
         contentContainerStyle={styles.list}
-        ListEmptyComponent={<Text style={styles.empty}>No reports yet.</Text>}
-        renderItem={({ item }) => (
-          <View style={styles.card}>
-            <Text style={styles.date}>Report · {reportPeriodLabel(item.date)}</Text>
-            <View style={styles.line}>
-              <Text style={styles.label}>Income</Text>
-              <CurrencyText amount={item.total_income} currency={item.base_currency} />
+        ListEmptyComponent={
+          <Text style={styles.empty}>No reports yet. Generate one above.</Text>
+        }
+        renderItem={({ item }) => {
+          if (item.type === 'header') {
+            return (
+              <Pressable style={styles.monthRow} onPress={() => toggleMonth(item.monthKey)}>
+                <Text style={styles.monthTitle}>{item.title}</Text>
+                <Text style={styles.monthMeta}>
+                  {item.count} {item.count === 1 ? 'report' : 'reports'}{' '}
+                  {item.collapsed ? '▸' : '▾'}
+                </Text>
+              </Pressable>
+            )
+          }
+          const report = item.report
+          return (
+            <View style={styles.card}>
+              <View style={styles.cardInfo}>
+                <Text style={styles.date} numberOfLines={1}>
+                  {reportPeriodLabel(report.date)}
+                </Text>
+                <Text style={styles.caption} numberOfLines={1}>
+                  Income {formatMoney(report.total_income, report.base_currency)} ·
+                  Expenses {formatMoney(report.total_expense, report.base_currency)}
+                </Text>
+              </View>
+              <View style={styles.cardRight}>
+                <CurrencyText
+                  amount={report.net_balance}
+                  currency={report.base_currency}
+                  style={styles.netValue}
+                />
+                <Pressable style={styles.share} onPress={() => share(report)} hitSlop={8}>
+                  <Text style={styles.shareText}>Share</Text>
+                </Pressable>
+              </View>
             </View>
-            <View style={styles.line}>
-              <Text style={styles.label}>Expense</Text>
-              <CurrencyText amount={item.total_expense} currency={item.base_currency} />
-            </View>
-            <View style={[styles.line, styles.net]}>
-              <Text style={styles.label}>Net balance</Text>
-              <CurrencyText amount={item.net_balance} currency={item.base_currency} />
-            </View>
-            <Pressable style={styles.share} onPress={() => share(item)}>
-              <Text style={styles.shareText}>Share PDF</Text>
-            </Pressable>
-          </View>
-        )}
+          )
+        }}
       />
     </View>
   )
@@ -292,19 +360,32 @@ const createStyles = (colors) =>
     },
     generateText: { color: '#ffffff', fontWeight: '600', fontSize: 14 },
     list: { padding: spacing.lg, paddingTop: 0 },
+    monthRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 10,
+      paddingHorizontal: 2
+    },
+    monthTitle: { fontSize: 13, fontWeight: '700', color: colors.textPrimary },
+    monthMeta: { fontSize: 12, color: colors.textSecondary },
     card: {
+      flexDirection: 'row',
+      alignItems: 'center',
       backgroundColor: colors.surface,
       borderWidth: 1,
       borderColor: colors.border,
-      borderRadius: radii.lg,
-      padding: spacing.lg,
-      marginBottom: spacing.md
+      borderRadius: radii.md,
+      paddingHorizontal: spacing.md,
+      paddingVertical: 10,
+      marginBottom: spacing.sm
     },
-    date: { fontSize: 15, fontWeight: '600', color: colors.textPrimary, marginBottom: 8 },
-    line: { flexDirection: 'row', justifyContent: 'space-between', marginVertical: 2 },
-    net: { borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 6, marginTop: 6 },
-    label: { fontSize: 13, color: colors.textSecondary },
-    share: { marginTop: 12, alignSelf: 'flex-end' },
-    shareText: { color: colors.primary, fontSize: 14, fontWeight: '600' },
+    cardInfo: { flex: 1, marginRight: spacing.sm },
+    cardRight: { alignItems: 'flex-end', gap: 2 },
+    date: { fontSize: 14, fontWeight: '600', color: colors.textPrimary, marginBottom: 2 },
+    caption: { fontSize: 11, color: colors.textSecondary },
+    netValue: { fontSize: 15, fontWeight: '700' },
+    share: { alignSelf: 'flex-end' },
+    shareText: { color: colors.primary, fontSize: 13, fontWeight: '600' },
     empty: { color: colors.textSecondary, fontSize: 13, paddingVertical: 32, textAlign: 'center' }
   })

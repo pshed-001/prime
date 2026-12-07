@@ -207,7 +207,8 @@ export async function generateReportForPeriod({
     timezone: settings.timezone,
     generatedAt
   })
-  const rendered = await Print.printToFileAsync({ html, width: 842, height: 595 })
+  // Portrait A4 at 72 PPI (595 x 842) matches the @page rule in the HTML.
+  const rendered = await Print.printToFileAsync({ html, width: 595, height: 842 })
   const pdfPath = await persistPdf(rendered.uri, periodKey, userId, id)
 
   if (existing) {

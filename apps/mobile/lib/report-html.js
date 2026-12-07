@@ -39,7 +39,10 @@ function rateLabel(row, baseCurrency) {
   if (row.currency === baseCurrency) return '1.00'
   const rate = Number(row.exchange_rate)
   if (!Number.isFinite(rate) || rate <= 0) return '—'
-  return `${rate.toFixed(6)}${row.rate_is_est ? ' ~' : ''}`
+  // Keep the column narrow enough for portrait A4: two decimals for large
+  // rates (e.g. USD -> NGN), four for mid-range, six for tiny rates.
+  const decimals = rate >= 100 ? 2 : rate >= 1 ? 4 : 6
+  return `${rate.toFixed(decimals)}${row.rate_is_est ? ' ~' : ''}`
 }
 
 export function renderReportHtml(report) {
@@ -73,8 +76,8 @@ export function renderReportHtml(report) {
                 <td class="num muted">${row.index}</td>
                 <td class="nowrap">${escapeHtml(row.day)}</td>
                 <td class="nowrap">${timeInTimezone(timezone, new Date(row.timestamp))}</td>
-                <td>${escapeHtml(description)}</td>
-                <td>${escapeHtml(category)}</td>
+                <td class="wrap">${escapeHtml(description)}</td>
+                <td class="wrap">${escapeHtml(category)}</td>
                 <td class="${typeClass}">${typeLabel}</td>
                 <td class="num">${escapeHtml(money(row.amount, row.currency))}</td>
                 <td class="num muted">${escapeHtml(rateLabel(row, baseCurrency))}</td>
@@ -90,77 +93,85 @@ export function renderReportHtml(report) {
       <head>
         <meta charset="utf-8" />
         <style>
-          @page { size: A4 landscape; margin: 12mm; }
+          @page { size: A4 portrait; margin: 10mm; }
           * { box-sizing: border-box; }
           body {
             font-family: -apple-system, 'Segoe UI', Arial, sans-serif;
             color: #111827;
-            font-size: 10px;
+            font-size: 9px;
             margin: 0;
           }
           .header {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            border-bottom: 3px solid #059669;
-            padding-bottom: 12px;
+            border-bottom: 2.5px solid #059669;
+            padding-bottom: 9px;
           }
-          .brand { display: flex; align-items: center; gap: 12px; }
+          .brand { display: flex; align-items: center; gap: 10px; }
           .logo {
-            width: 46px; height: 46px;
-            border-radius: 10px;
+            width: 40px; height: 40px;
+            border-radius: 9px;
             border: 1px solid #d1fae5;
           }
           .brand h1 {
-            font-size: 21px; margin: 0;
+            font-size: 18px; margin: 0;
             color: #065f46; letter-spacing: 1px;
           }
-          .brand p { margin: 2px 0 0; color: #6b7280; font-size: 10px; }
-          .meta { text-align: right; color: #374151; font-size: 9.5px; line-height: 1.6; }
+          .brand p { margin: 1px 0 0; color: #6b7280; font-size: 9px; }
+          .meta { text-align: right; color: #374151; font-size: 8.5px; line-height: 1.55; }
           .meta strong { color: #111827; }
-          .cards { display: flex; gap: 8px; margin: 14px 0 10px; }
+          .cards { display: flex; gap: 6px; margin: 11px 0 8px; }
           .card {
             flex: 1;
             border: 1px solid #e5e7eb;
-            border-radius: 7px;
-            padding: 8px 10px;
+            border-radius: 6px;
+            padding: 6px 8px;
             background: #f9fafb;
           }
           .card .label {
-            color: #6b7280; font-size: 8px;
-            text-transform: uppercase; letter-spacing: 0.6px;
+            color: #6b7280; font-size: 7px;
+            text-transform: uppercase; letter-spacing: 0.5px;
           }
-          .card .value { font-size: 14px; font-weight: 700; margin-top: 2px; }
+          .card .value { font-size: 12px; font-weight: 700; margin-top: 2px; }
           .income { color: #047857; }
           .expense { color: #b91c1c; }
           .neutral { color: #111827; }
-          table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+          table {
+            width: 100%; border-collapse: collapse; margin-top: 4px;
+            table-layout: fixed;
+          }
+          thead { display: table-header-group; }
           thead th {
             background: #065f46; color: #ffffff;
-            text-align: left; padding: 6px 5px;
-            font-size: 8px; text-transform: uppercase; letter-spacing: 0.4px;
+            text-align: left; padding: 5px 3px;
+            font-size: 7px; text-transform: uppercase; letter-spacing: 0.3px;
+            word-break: break-word;
           }
           tbody td {
-            padding: 5px;
+            padding: 4px 3px;
+            font-size: 8px;
             border-bottom: 1px solid #e5e7eb;
             vertical-align: top;
           }
           tbody tr:nth-child(even) { background: #f9fafb; }
           tfoot td {
-            padding: 7px 5px;
+            padding: 6px 3px;
             border-top: 2px solid #065f46;
             font-weight: 700;
+            font-size: 8.5px;
           }
           .num { text-align: right; white-space: nowrap; }
           .nowrap { white-space: nowrap; }
+          .wrap { word-break: break-word; }
           .muted { color: #6b7280; }
           .strong { font-weight: 700; }
-          .type-income { color: #047857; font-weight: 600; white-space: nowrap; }
-          .type-expense { color: #b91c1c; font-weight: 600; white-space: nowrap; }
-          .empty { text-align: center; color: #6b7280; padding: 22px; }
+          .type-income { color: #047857; font-weight: 600; }
+          .type-expense { color: #b91c1c; font-weight: 600; }
+          .empty { text-align: center; color: #6b7280; padding: 20px; }
           .footer {
             display: flex; justify-content: space-between;
-            margin-top: 14px; color: #9ca3af; font-size: 8px;
+            margin-top: 10px; color: #9ca3af; font-size: 7.5px;
           }
         </style>
       </head>
@@ -201,6 +212,18 @@ export function renderReportHtml(report) {
         </div>
 
         <table>
+          <colgroup>
+            <col style="width: 3%" />
+            <col style="width: 10%" />
+            <col style="width: 8%" />
+            <col style="width: 19%" />
+            <col style="width: 11%" />
+            <col style="width: 7%" />
+            <col style="width: 11%" />
+            <col style="width: 8%" />
+            <col style="width: 11%" />
+            <col style="width: 12%" />
+          </colgroup>
           <thead>
             <tr>
               <th>#</th>
